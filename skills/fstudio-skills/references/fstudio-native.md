@@ -55,10 +55,11 @@
 
 ---
 
-## 6. 改串口/通信配置后记得单独落盘
+## 6. 通信、文本库、标签与报警的原生落盘规则
 
-- 通信配置（串口波特率、Modbus 主从等）保存在 `HMIInfo` 对应的独立配置文件里，普通画布的 `fstudio_visible_save` **不一定**把它写进硬盘！
-- 改完原生端口配置后，要调 `HMIInfo.SaveToFile` 落盘到本工程真实路径，再保存、重开、回读并编译验证。
+- **通信配置（串口 Modbus RTU / 网口 Modbus TCP）**：保存在 `HMI\System\ConnectInfo.cfg` 对应的 `HMIInfo` 模型里，普通画布的 `fstudio_visible_save` **不一定**把它写进硬盘！直接用 `fstudio_port_configure_modbus_rtu`、`fstudio_port_add_modbus_tcp` 或 `fstudio_port_remove_ethernet_plc`，工具会自动校验并调用 `HMIInfo.SaveToFile` 落盘，再调 `fstudio_address_configure_modbus_rtu` / `fstudio_address_configure_modbus_tcp` 绑定寄存器。
+- **报警库存在 SQLite（`fs2.s3db`），不在普通 XML**：FStudio 3.x 的 `AlertAndEventConfigInfo` 保存前会清空旧集合，实际报警条目存在内置数据库里，且定制纯文字报警需设 `UsingType = None`（不是 Custom）。请直接用 `fstudio_alarm_list` / `fstudio_alarm_add` / `fstudio_alarm_remove`，不要手改 `AlertAndEventConfigInfo.cfg`。
+- **文本库、地址标签、C 宏**：`fstudio_textlib_*`、`fstudio_label_*`、`fstudio_macro_*` 都会自动走原生保存和编译队列标记；其中修改或新增 C 宏后会自动标记 `NeedRebuild = true`，随后编译即可生效。
 
 ---
 

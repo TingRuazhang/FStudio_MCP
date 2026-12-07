@@ -381,7 +381,18 @@ namespace FStudioMcp {
     oldBitmap=SelectObject(memoryDc,bitmapHandle);
     // PW_CLIENTONLY 保留真实运行客户区，不包含桌面其他应用，也不依赖前台屏幕像素。
     if(!PrintWindow(window,memoryDc,1))throw new InvalidOperationException("Native simulator PrintWindow failed");
-    var source=Imaging.CreateBitmapSourceFromHBitmap(bitmapHandle,IntPtr.Zero,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+    var rawSource=Imaging.CreateBitmapSourceFromHBitmap(bitmapHandle,IntPtr.Zero,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+    // PrintWindow 写入 32bpp GDI 位图时第 4 字节(A)为 0；按 Bgr32 解释原始像素并转为无 Alpha 的 Bgr24，防止导出全透明黑图。
+    BitmapSource source;
+    if(rawSource.Format==PixelFormats.Bgra32||rawSource.Format==PixelFormats.Pbgra32||rawSource.Format==PixelFormats.Bgr32){
+     int stride=width*4;
+     var pixels=new byte[stride*height];
+     rawSource.CopyPixels(pixels,stride,0);
+     var bgr32=BitmapSource.Create(width,height,96,96,PixelFormats.Bgr32,null,pixels,stride);
+     source=new FormatConvertedBitmap(bgr32,PixelFormats.Bgr24,null,0);
+    }else{
+     source=new FormatConvertedBitmap(rawSource,PixelFormats.Bgr24,null,0);
+    }
     source.Freeze();TaskPreviewSavePng(source,file);taskPreviewCapturedSimulatorId=processId;
    } finally {
     if(memoryDc!=IntPtr.Zero&&oldBitmap!=IntPtr.Zero)SelectObject(memoryDc,oldBitmap);

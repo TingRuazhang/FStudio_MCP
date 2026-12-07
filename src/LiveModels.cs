@@ -22,6 +22,8 @@ namespace FStudioMcp {
   // 原生编译器错误回调也会读取元数据，使用并发字典；原生 getter 始终在缓存锁外执行。
   static readonly ConcurrentDictionary<Tuple<Type,string>,PropertyInfo> modelProperties=new ConcurrentDictionary<Tuple<Type,string>,PropertyInfo>();
   static void ClearRefs(){refs.Clear();reverseRefs.Clear();refViews.Clear();drawingDrafts.Clear();modelProperties.Clear();}
+  static readonly System.Text.RegularExpressions.Regex MemberPathRegex=new System.Text.RegularExpressions.Regex(@"\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,15}\z",System.Text.RegularExpressions.RegexOptions.Compiled);
+  static readonly ConcurrentDictionary<string,MethodInfo> iocResolveCache=new ConcurrentDictionary<string,MethodInfo>(StringComparer.Ordinal);
   /// <summary>释放临时草稿的全部句柄和反向索引；成功提交后应再以页面归属重新描述模型。</summary>
   internal static void ClearScopeHandles(object scope){
    foreach(var id in refViews.Where(x=>Object.ReferenceEquals(x.Value,scope)).Select(x=>x.Key).ToArray()){
@@ -64,7 +66,7 @@ namespace FStudioMcp {
    if(String.IsNullOrWhiteSpace(path))throw new ArgumentException("Member path must not be empty");
    var segments=path.Split('.');
    if(segments.Any(s=>String.IsNullOrWhiteSpace(s)))throw new ArgumentException("Member path contains an empty property: "+path);
-   if(path.Length>512||!System.Text.RegularExpressions.Regex.IsMatch(path,@"\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,15}\z"))
+   if(path.Length>512||!MemberPathRegex.IsMatch(path))
     throw new ArgumentException("Expected a property path with 1..16 ASCII identifier segments and at most 512 characters");
    return segments;
   }
@@ -122,7 +124,13 @@ namespace FStudioMcp {
   static object OwningScope(string id){object scope;return refViews.TryGetValue(id,out scope)?scope:null;}
   static object OwningView(string id){var scope=OwningScope(id);var draft=scope as DrawingDraft;return draft==null?scope:draft.CommittedView;}
   static object Ref(Dictionary<string,object>a){object o;if(!refs.TryGetValue(S(a,"ref"),out o))throw new ArgumentException("Unknown or expired model reference");return o;}
-  static object Resolve(string name){var type=Native(name);var ioc=Native("Flexem.Infrastructure.IoC");return ioc.GetMethods().Single(m=>m.Name=="Resolve"&&m.IsGenericMethodDefinition&&m.GetParameters().Length==0).MakeGenericMethod(type).Invoke(null,new object[0]);}
+  static object Resolve(string name){
+   var closed=iocResolveCache.GetOrAdd(name,n=>{
+    var type=Native(n);var ioc=Native("Flexem.Infrastructure.IoC");
+    return ioc.GetMethods().Single(m=>m.Name=="Resolve"&&m.IsGenericMethodDefinition&&m.GetParameters().Length==0).MakeGenericMethod(type);
+   });
+   return closed.Invoke(null,new object[0]);
+  }
   static object LiveState(){
    var windows=Application.Current==null?new Window[0]:Application.Current.Windows.Cast<Window>().ToArray();
    var hmi=CurrentProject()==null?null:Member(Resolve("Flexem.Studio.Hmi.Project.IHmiProjectService"),"CurrentProject");
@@ -200,8 +208,8 @@ namespace FStudioMcp {
   static object[] ModelBatchEntries(Dictionary<string,object> arguments,string name){
    object input;
    if(!arguments.TryGetValue(name,out input)||input==null||input is string||input is IDictionary||!(input is IEnumerable))throw new ArgumentException(name+" must be a non-empty array");
-   var entries=((IEnumerable)input).Cast<object>().Take(101).ToArray();
-   if(entries.Length==0||entries.Length>100)throw new ArgumentException(name+" must contain between 1 and 100 entries");
+   var entries=((IEnumerable)input).Cast<object>().Take(201).ToArray();
+   if(entries.Length==0||entries.Length>200)throw new ArgumentException(name+" must contain between 1 and 200 entries");
    return entries;
   }
   /// <summary>先完成路径、归属、重复项和值转换检查，再开始事务；输入错误不会造成部分写入。</summary>
@@ -247,7 +255,7 @@ namespace FStudioMcp {
   /// <summary>为多个控件展开相同属性设置，总量上限仍为 100；由统一写入入口保证单事务与完整预校验。</summary>
   static object ApplyModelProperties(Dictionary<string,object> a){
    var ids=ModelBatchEntries(a,"refs");var properties=ModelBatchEntries(a,"properties");
-   if(ids.Length*properties.Length>100)throw new ArgumentException("Expanded batch must not exceed 100 property changes");
+   if(ids.Length*properties.Length>200)throw new ArgumentException("Expanded batch must not exceed 200 property changes");
    var changes=new List<object>();
    foreach(var id in ids){
     if(!(id is string)||String.IsNullOrWhiteSpace((string)id))throw new ArgumentException("Each refs entry must be a model reference string");

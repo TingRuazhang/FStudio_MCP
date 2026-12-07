@@ -34,14 +34,21 @@ description: 用 FStudio MCP 又快又稳地制作、还原和修改繁易触摸
 | --- | --- | --- |
 | 开场摸底（工程/设备/页面/状态） | `fstudio_session_overview` | 1 次调用顶原来 4～5 次查询 |
 | 查有哪些控件、能不能过编译 | `fstudio_drawing_tools` | 直接返回短名、`tool_properties` 枚举和避坑状态 |
-| 找已有控件、看坐标/大小/属性 | `fstudio_canvas_snapshot` | 支持 `names` / `name_prefix` / `types` 和 `members` 顺带读值 |
-| 一次读多个控件的已知属性 | `fstudio_model_get_many` | 一次最多读 100 项，支持 `Position.Width` 这种点路径 |
-| 批量新建一批常见控件 | `fstudio_canvas_create_many` | 1 次建 1～30 个；支持短名、`presets` 样式复用，还能**一次顺带配好**本地/Modbus RTU 地址、倍率、限值、位开关和切页动作 |
-| 给多个控件设**一样**的属性（如统一宽高/颜色） | `fstudio_model_apply_many` | 1 个事务改完，失败自动回滚 |
-| 给多个控件设**不同**的坐标或参数 | `fstudio_model_set_many` | 1 次最多改 100 项，打包提交 |
+| 找已有控件 + 顺手布局体检 | `fstudio_canvas_snapshot` | 支持 `names`/`name_prefix`/`types` 和 `members` 读值，加上 **`audit: true, audit_overlaps: true`** 一次把越界、未命名、重名、局部重叠全查出来 |
+| 一次读多个控件的已知属性 | `fstudio_model_get_many` | 一次最多读 **200** 项，支持 `Position.Width` 这种点路径 |
+| 批量新建一批常见控件 | `fstudio_canvas_create_many` | 1 次建 **1～80** 个（最多 30 套 `presets`）；支持短名，还能**一次顺带配好**开关/指示灯的标签字、多态颜色、指示地址、本地/RTU/TCP 地址、倍率、限值和切页/加减动作 |
+| 开关/指示灯补配文字和颜色 | `fstudio_canvas_configure_switch_appearance` | 一步给按钮/指示灯写多状态文字（`labels`+字号颜色对齐）、各状态填充/边框色（`colors`）和状态灯地址（`indicator`） |
+| 批量对齐 / 等距分布 / 等大小 / 平移 | `fstudio_canvas_layout` | 1 个事务搞定 `align_*`、`center_h/v`、`distribute_h/v`、`same_width/height/size` 和 `offset` |
+| 原地复制出一排同类控件 | `fstudio_canvas_duplicate` | 把配好的 1 个控件带样式和属性直接复制 **1～20 份**按 `dx`/`dy` 等距排开 |
+| 给多个控件设**一样**的属性（如统一宽高/颜色） | `fstudio_model_apply_many` | 展开最多 **200** 项，1 个事务改完，失败自动回滚 |
+| 给多个控件设**不同**的坐标或参数 | `fstudio_model_set_many` | 1 次最多改 **200** 项，打包提交 |
 | 一次删掉一批控件 | `fstudio_canvas_remove_many` | 1 个撤销事务删 1～100 个，带 `page_uuid` 防误删 |
 | 摸索生僻/特殊控件 | `fstudio_canvas_prepare` → 配属性 → `fstudio_canvas_commit` | 先拿 1 个试水，不用了记得 `fstudio_canvas_discard` 丢弃 |
-| 后台编译并等结果 | `fstudio_build_start` → `fstudio_build_status(wait_seconds=20)` | 服务端自动等编译完成，省掉反复轮询 |
+| 调控件遮挡/前后层级 | `fstudio_canvas_reorder` | 一键置顶(`to_top`)、置底(`to_bottom`)、上移(`forward`)、下移(`backward`)，支持原生撤销 |
+| 配弹窗或换页面底色/渐变 | `fstudio_page_configure_popup` / `fstudio_page_set_background` | 把 Basic 页设成弹窗，或直接改页面纯色/渐变底色 |
+| 配串口 Modbus RTU / 网口 TCP | `fstudio_port_configure_modbus_rtu` / `fstudio_port_add_modbus_tcp` | 先用 `fstudio_port_list` 查端口，一键配好主站/从站并保存，拿 `device_id` 直接绑 4X |
+| 管文本库 / 标签 / C宏 / 报警 | `fstudio_textlib_*` / `fstudio_label_*` / `fstudio_macro_*` / `fstudio_alarm_*` | 增删改查一步保存：多语言状态文字、符号地址标签、C 宏代码、位/字报警 |
+| **一键保存并隔离编译** | **`fstudio_save_and_build(wait_seconds=30)`** | 1 次调用自动完成：保存工程 → 启动隔离编译 → 等到出结果，省掉三步往返 |
 | 等慢任务出结果 | `fstudio_visible_job(job_id, wait_seconds=15)` | 查同一个 `job_id`，绝不重发写操作 |
 
 > 提示：如果连的是旧版宿主没有某个新工具，看 [references/mcp-workflow.md](references/mcp-workflow.md) 里的降级替代方案。
@@ -59,7 +66,7 @@ description: 用 FStudio MCP 又快又稳地制作、还原和修改繁易触摸
 
 | 当前遇到什么事 | 去读这份资料 |
 | --- | --- |
-| 想直接抄常用控件的 JSON 写法（文字/卡片/数值/RTU/开关/切页/进度弧/图片） | [references/recipes.md](references/recipes.md) |
+| 想直接抄常用控件和配置的 JSON 写法（文字/数值/RTU/TCP/切页/字开关/弹窗/文本库/标签/宏/报警/层级） | [references/recipes.md](references/recipes.md) |
 | 想看批量操作细节、预设怎么合并、怎么用 `check_layout.py` 自动查对齐和越界 | [references/mcp-workflow.md](references/mcp-workflow.md) |
 | 照设计稿画屏：公共页怎么分、字体单位怎么留白、透明 PNG 和状态灯怎么选 | [references/design-and-components.md](references/design-and-components.md) |
 | 踩到 FStudio 怪坑：Modbus 4X 地址 65540、负数补码、小数位重复缩放、限值空对象、扇形进度、PNG 透明开关、串口保存 | [references/fstudio-native.md](references/fstudio-native.md) |

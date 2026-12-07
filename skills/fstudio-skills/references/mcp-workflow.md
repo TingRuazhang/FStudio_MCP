@@ -33,14 +33,17 @@
 
 ## 三、接手旧页面 / 局部修改：4 步搞定
 
-1. **找控件并顺带看值**：调 `fstudio_canvas_snapshot`，带上 `page_uuid` 防错页，可用 `names`、`name_prefix`（如 `"card1."`）或 `types`（如 `["NumericCharInfo"]`）精准筛选，还能传 `members`（最多 10 个点路径）一次把属性值带出来。
+1. **找控件并顺带看值 + 内联布局体检**：调 `fstudio_canvas_snapshot`，带上 `page_uuid` 防错页，可用 `names`、`name_prefix`（如 `"card1."`）或 `types` 精准筛选，传 `members`（最多 10 个点路径）带出属性值；加上 **`audit: true, audit_overlaps: true`** 还能顺便把越界、未命名、重名、非包含型局部重叠一起查完！
    - 如果返回里有 `missing_names` 或 `duplicate_names`，先弄清为什么少名字/重名，**不要盲目挑第一个改**。
-2. **补读其余字段**：快照里已经有名字、UUID、类型、坐标和宽高，不用再重复读；要看其他属性，打包进 1 次 `fstudio_model_get_many`（最多 100 项）。
-3. **打包修改或删除**：
-   - 多个控件设**同样的值**（比如统一宽 180、背景色一致）→ `fstudio_model_apply_many`（展开总数 <= 100）。
-   - 多个控件设**不同的值**（比如排一行坐标）→ `fstudio_model_set_many`（<= 100 项）。
-   - 要清掉一批旧控件 → `fstudio_canvas_remove_many`（<= 100 个，1 个撤销步）。
-4. **收尾核对**：快速操作现在默认在宿主里等最多 1.5 秒，大多数一次就能直接拿到 `completed` 结果；如果碰到慢操作返回 `job_id`，用 `fstudio_visible_job(job_id, wait_seconds=15)` 等同一个任务，**别重发写操作**。做完一个逻辑块再统一 `fstudio_visible_save`。
+2. **补读其余字段**：快照里已经有名字、UUID、类型、坐标、`z_index` 和宽高，不用再重复读；要看其他属性，打包进 1 次 `fstudio_model_get_many`（最多 **200** 项）。
+3. **打包修改、对齐、克隆或删除**：
+   - 多个控件设**同样的值**（比如统一背景色）→ `fstudio_model_apply_many`（展开总数 <= **200**）。
+   - 多个控件设**不同的值** → `fstudio_model_set_many`（<= **200** 项）。
+   - 对齐/等距分布/等宽等高/整体平移 → **`fstudio_canvas_layout`**（1 个事务搞定）。
+   - 相同控件原地平铺多份 → **`fstudio_canvas_duplicate`**（1 个事务深拷贝 1～20 份）。
+   - 调整谁挡住谁 → **`fstudio_canvas_reorder`**（置顶/置底/上移/下移）。
+   - 清掉一批旧控件 → `fstudio_canvas_remove_many`（<= 100 个，1 个撤销步）。
+4. **保存并验证**：快速操作走长连接复用命名管道并在宿主内短等 1.5 秒，绝大多数调完一次就返回 `completed`。做完一页直接调 **`fstudio_save_and_build(wait_seconds=30)`** 一步完成保存+隔离编译。
 
 > 易混提醒：编辑器模型里的路径是 `Position.Width`，**不是** XML 里的 `DisplaySettings.Position`。不确定属性名时，对着对象调一次 `fstudio_model_inspect` 看真实公开属性。
 
@@ -48,15 +51,18 @@
 
 ## 四、批量创建控件（`fstudio_canvas_create_many`）省心用法
 
-- **容量上限**：单批 1～30 个控件、最多 20 个 `presets`；单个控件最多 60 个 `properties`、8 个本地地址、8 个 Modbus RTU 地址；全批展开最多 1,200 个属性。
-- **工具名可简写**：直接写 `"StaticTextTool"`、`"NumericCharTool"`、`"RectangleTool"`、`"BitLampTool"`、`"SwitchTool"`，不用背长长的 `Flexem.Studio.GraphicsDesigner.Tools.`。
+- **容量上限**：单批 **1～80** 个控件、最多 **30** 个 `presets`；单个控件最多 60 个 `properties`、8 个本地地址、8 个 RTU 地址、8 个 TCP 地址；全批展开最多 **3,000** 个属性。
+- **工具名可简写**：直接写 `"StaticTextTool"`、`"NumericCharTool"`、`"RectangleTool"`、`"SwitchTool"`（注意：**状态指示灯也是 `SwitchTool` 设 `tool_properties.IsIndicator=true`**，没有单独的 `BitLampTool`），不用背长命名空间。
 - **合并规则**：`presets` 里放共用样式和模式（别把上一工程的 UUID 或未经核对的设备地址写进通用预设）；控件自身写的字段会覆盖预设里的同名字段，坐标 `x/y/width/height` 和唯一 `name` 必须每个控件自己写。
-- **一站式内联配置**：不用建完控件再一个个调配置工具，以下 5 项都可以在批量创建时（或预设里）**直接写进去**：
+- **一站式内联配置**：不用建完控件再一个个调配置工具，下面这些都能在批量创建时（或预设里）**一次写进去**：
   - `local_addresses`：本地位/字寄存器
-  - `modbus_rtu_addresses`：本工程已启用串口的 Modbus RTU 4X 地址（位地址加 `bit: 0..15`）
+  - `modbus_rtu_addresses`：已启用串口的 Modbus RTU 4X 地址（位地址加 `bit: 0..15`）
+  - `modbus_tcp_addresses`：已添加网口 Modbus_TCP 从站的 4X 地址（位地址加 `bit: 0..15`）
   - `numeric_zoom`：数值倍率/偏移（`NumericCharTool`）
   - `numeric_limits`：数值上下限常量，`use_limit: true`（`NumericCharTool`）
-  - `bit_switch` 或 `switch_action`：开关动作初始化（`SwitchTool`，二选一）
+  - `bit_switch` / `window_switch` / `word_switch` / `switch_action`：位按钮、切页弹窗按钮、写字/加减按钮或其余原生开关动作（`SwitchTool`，四选一）
+  - **`switch_labels` / `switch_label_style` / `switch_colors` / `switch_indicator`**：一步配好开关/指示灯各状态的显示文字、字体配色、状态填充/边框色与位/字指示寄存器（`SwitchTool`）
+- **调层级不重画**：先用 `fstudio_canvas_snapshot` 看各控件 `z_index`，再调 `fstudio_canvas_reorder`（`to_top` / `to_bottom` / `forward` / `backward`）调前后遮挡。
 - **静态文字注意**：`text` / `text_style` 仅用于 `StaticTextTool`，且 `text` 不能为空白；其他按钮/指示灯的标题要走各自真实模型属性。
 - **盯紧 `bounds_adjusted`**：FStudio 会按字号、字库和数字位数自动撑大控件，返回 `bounds_adjusted: true` 时一定要看 `actual_bounds`，别让撑大的文字把旁边单位挤歪；保存重开后再回读一次确认最终尺寸。
 

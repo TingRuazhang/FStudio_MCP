@@ -185,7 +185,7 @@ public static class DrawingContractsHarness {
    Check(Items(Invoke("ValidateBatchSpecifications",D("widgets",new object[]{text}),page)).Length==1,"Native text style contract");
    text["text_style"]=D("color","blue");Reject(()=>Invoke("ValidateBatchSpecifications",D("widgets",new object[]{text}),page),"Exact ARGB color");
    text["text_style"]=D("alignment","Center");Reject(()=>Invoke("ValidateBatchSpecifications",D("widgets",new object[]{text}),page),"Unsupported style");
-   var large=Enumerable.Range(0,21).Select(i=>{var w=Widget("many"+i);w["properties"]=Enumerable.Range(0,60).Select(j=>(object)D("member","Setting"+j,"value",j)).ToArray();return (object)w;}).ToArray();
+   var large=Enumerable.Range(0,51).Select(i=>{var w=Widget("many"+i);w["properties"]=Enumerable.Range(0,60).Select(j=>(object)D("member","Setting"+j,"value",j)).ToArray();return (object)w;}).ToArray();
    Reject(()=>Invoke("ValidateBatchSpecifications",D("widgets",large),page),"Expanded property budget");
    Check(page.Graphicses.Count==4&&!view.IsDirty,"Read/validation checks must leave the memory canvas unchanged");
    Console.WriteLine("Drawing contract checks passed: "+Passed);return 0;

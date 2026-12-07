@@ -48,16 +48,16 @@ class GenerationTests(unittest.TestCase):
         service.visible.request.assert_not_called()
 
     def test_preset_limit_applies_after_expansion(self):
-        props = [{'member': f'P{i}', 'value': i} for i in range(41)]
-        widgets = [dict(self.widget(preset='base'), name=f'item{i}') for i in range(30)]
-        with self.assertRaisesRegex(ValueError, '1200'):
+        props = [{'member': f'P{i}', 'value': i} for i in range(60)]
+        widgets = [dict(self.widget(preset='base'), name=f'item{i}') for i in range(51)]
+        with self.assertRaisesRegex(ValueError, '3000'):
             expand_widgets(widgets, {'base': {'properties': props}})
 
     def test_schema_rejects_unknown_fields_nan_and_excess_presets(self):
         spec = BY_NAME['fstudio_canvas_create_many']['inputSchema']
         for args in ({'widgets': [dict(self.widget(), x=float('nan'))]},
                      {'widgets': [dict(self.widget(), typo=True)]},
-                     {'widgets': [self.widget()], 'presets': {str(i): {} for i in range(21)}}):
+                     {'widgets': [self.widget()], 'presets': {str(i): {} for i in range(31)}}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 validate(args, spec)
 
@@ -65,7 +65,7 @@ class GenerationTests(unittest.TestCase):
         service = FStudio.__new__(FStudio)
         service.visible = Mock()
         for refs, props in ((['a']*2, [{'member': 'X', 'value': 1}]),
-                            ([str(i) for i in range(51)], [{'member': 'X', 'value': 1}, {'member': 'Y', 'value': 2}])):
+                            ([str(i) for i in range(101)], [{'member': 'X', 'value': 1}, {'member': 'Y', 'value': 2}])):
             with self.assertRaises(ValueError):
                 service.model_apply_many(refs, props)
         service.visible.request.assert_not_called()
@@ -111,7 +111,7 @@ class GenerationTests(unittest.TestCase):
             serve(service)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(replies[0]['result']['serverInfo']['version'], API_VERSION)
-        self.assertEqual(API_VERSION, '1.0.0-rc')
+        self.assertEqual(API_VERSION, '1.1.0-rc')
         # 工具会持续扩充；核对实际注册名称及唯一性，避免把旧版本数量误当成协议契约。
         listed = [item['name'] for item in replies[1]['result']['tools']]
         self.assertEqual(set(listed), set(BY_NAME))

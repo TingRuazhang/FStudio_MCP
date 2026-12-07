@@ -1,9 +1,11 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 
 namespace FStudioMcp {
  internal static partial class VisibleHost {
@@ -163,10 +165,25 @@ namespace FStudioMcp {
    return Obj("timer",DescribeOwned(item,view),"index",index,"page_uuid",PageUuid(page).ToString(),"trigger",sourceAddress,"target",targetAddress,"cycle",Member(trigger,"ExecutionCycle"),"native_cycle_description",Member(item,"ExecutionCycle"),"action",action,"native_undo_transaction",true,"dirty",Member(view,"IsDirty"),"persistence","save_project_to_persist","graphic_inserted",false,"hardware_io",false);
   }
 
+  static readonly ConcurrentDictionary<string,MethodInfo> staticMethodCache=new ConcurrentDictionary<string,MethodInfo>(StringComparer.Ordinal);
   static object PageStatic(string type,string method,params object[] args) {
-   var choices=Native(type).GetMethods(BindingFlags.Public|BindingFlags.Static).Where(m=>m.Name==method&&!m.ContainsGenericParameters&&m.GetParameters().Length==args.Length&&m.GetParameters().Select((p,i)=>args[i]==null||p.ParameterType.IsInstanceOfType(args[i])).All(x=>x)).ToArray();
-   if(choices.Length!=1)throw new InvalidOperationException("Native page method is missing or ambiguous: "+type+"."+method);
-   return choices[0].Invoke(null,args);
+   bool cacheable=true;
+   var keyParts=new string[args.Length+2];keyParts[0]=type;keyParts[1]=method;
+   for(int i=0;i<args.Length;i++){
+    if(args[i]==null){cacheable=false;break;}
+    keyParts[i+2]=args[i].GetType().AssemblyQualifiedName;
+   }
+   MethodInfo chosen;
+   if(cacheable){
+    string key=String.Join("|",keyParts);
+    if(staticMethodCache.TryGetValue(key,out chosen))return chosen.Invoke(null,args);
+    var choices=Native(type).GetMethods(BindingFlags.Public|BindingFlags.Static).Where(m=>m.Name==method&&!m.ContainsGenericParameters&&m.GetParameters().Length==args.Length&&m.GetParameters().Select((p,i)=>p.ParameterType.IsInstanceOfType(args[i])).All(x=>x)).ToArray();
+    if(choices.Length!=1)throw new InvalidOperationException("Native page method is missing or ambiguous: "+type+"."+method);
+    chosen=choices[0];staticMethodCache[key]=chosen;return chosen.Invoke(null,args);
+   }
+   var dyn=Native(type).GetMethods(BindingFlags.Public|BindingFlags.Static).Where(m=>m.Name==method&&!m.ContainsGenericParameters&&m.GetParameters().Length==args.Length&&m.GetParameters().Select((p,i)=>args[i]==null||p.ParameterType.IsInstanceOfType(args[i])).All(x=>x)).ToArray();
+   if(dyn.Length!=1)throw new InvalidOperationException("Native page method is missing or ambiguous: "+type+"."+method);
+   return dyn[0].Invoke(null,args);
   }
   static object PageServices(){return Member(Member(Resolve("Flexem.Studio.Hmi.Project.IHmiProjectService"),"CurrentProject"),"Services");}
   static object PageWindowService(){return Member(PageServices(),"WindowService");}
@@ -205,7 +222,57 @@ namespace FStudioMcp {
    var registered=Member(information,"Settings");var view=OpenPageView(PageUuid(registered));
    var settings=view==null?registered:Member(view,"Model");
    var uuid=PageUuid(settings);
-   return Obj("id",Member(settings,"Id"),"uuid",uuid.ToString(),"name",Member(settings,"Name"),"type",Convert.ToString(Member(settings,"Type")),"width",Member(settings,"Width"),"height",Member(settings,"Height"),"file",PageFile(settings),"opened",(bool)CallNative(service,"IsWindowOpened",uuid),"dirty",view==null?false:Member(view,"IsDirty"));
+   var popupProp=settings.GetType().GetProperty("IsPopup");
+   bool isPopup=popupProp!=null&&popupProp.PropertyType==typeof(bool)&&(bool)popupProp.GetValue(settings,null);
+   return Obj("id",Member(settings,"Id"),"uuid",uuid.ToString(),"name",Member(settings,"Name"),"type",Convert.ToString(Member(settings,"Type")),"width",Member(settings,"Width"),"height",Member(settings,"Height"),"is_popup",isPopup,"file",PageFile(settings),"opened",(bool)CallNative(service,"IsWindowOpened",uuid),"dirty",view==null?false:Member(view,"IsDirty"));
+  }
+  static bool HasPopupArgs(Dictionary<string,object>a) {
+   return new[]{"is_popup","popup_position","popup_x","popup_y","show_title_bar","show_close_button","is_monopolistic"}.Any(a.ContainsKey);
+  }
+  static void ApplyPopupSettings(object model,Dictionary<string,object>a) {
+   if(a.ContainsKey("is_popup"))NativeSet(model,"IsPopup",Convert.ToBoolean(a["is_popup"]));
+   if(a.ContainsKey("popup_position")){
+    string pos=S(a,"popup_position");
+    if(pos!="Center"&&pos!="Custom")throw new ArgumentException("popup_position must be Center or Custom");
+    NativeSet(model,"PopupPosition",pos);
+   }
+   if(a.ContainsKey("popup_x"))NativeSet(model,"PopupX",Convert.ToInt32(BatchNumber(a["popup_x"],"popup_x",0,16384,true)));
+   if(a.ContainsKey("popup_y"))NativeSet(model,"PopupY",Convert.ToInt32(BatchNumber(a["popup_y"],"popup_y",0,16384,true)));
+   if(a.ContainsKey("show_title_bar"))NativeSet(model,"ShowTitleBar",Convert.ToBoolean(a["show_title_bar"]));
+   if(a.ContainsKey("show_close_button"))NativeSet(model,"ShowCloseButton",Convert.ToBoolean(a["show_close_button"]));
+   if(a.ContainsKey("is_monopolistic"))NativeSet(model,"IsMonopolistic",Convert.ToBoolean(a["is_monopolistic"]));
+   CallNative(model,"CheckPopupPositionRule");
+  }
+  static Dictionary<string,object> PopupDescription(object settings) {
+   return Obj("is_popup",Member(settings,"IsPopup"),"popup_position",Convert.ToString(Member(settings,"PopupPosition")),"popup_x",Member(settings,"PopupX"),"popup_y",Member(settings,"PopupY"),"show_title_bar",Member(settings,"ShowTitleBar"),"show_close_button",Member(settings,"ShowCloseButton"),"is_monopolistic",Member(settings,"IsMonopolistic"));
+  }
+  static bool HasBackgroundArgs(Dictionary<string,object>a) {
+   return new[]{"fill_mode","background_color","foreground_color","gradient_mode","gradient_orientation","opacity"}.Any(a.ContainsKey);
+  }
+  static string RequireArgbColor(object raw,string field) {
+   var s=raw as string;
+   if(s==null||!Regex.IsMatch(s,"^#[0-9A-Fa-f]{8}$"))throw new ArgumentException(field+" must be #AARRGGBB");
+   return s;
+  }
+  static void ApplyBackgroundSettings(object model,Dictionary<string,object>a) {
+   var bg=Member(model,"WindowBackground");
+   if(bg==null)throw new InvalidOperationException("WindowBackground is not initialized");
+   if(a.ContainsKey("fill_mode")){
+    string mode=S(a,"fill_mode");
+    if(mode!="SolidColor"&&mode!="Gradient")throw new ArgumentException("fill_mode must be SolidColor or Gradient");
+    NativeSet(bg,"BackgroundFillMode",mode);
+   }else if(a.ContainsKey("background_color")&&!a.ContainsKey("foreground_color")){
+    NativeSet(bg,"BackgroundFillMode","SolidColor");
+   }
+   if(a.ContainsKey("background_color"))NativeSet(bg,"BackgroundColor",RequireArgbColor(a["background_color"],"background_color"));
+   if(a.ContainsKey("foreground_color"))NativeSet(bg,"ForegroundColor",RequireArgbColor(a["foreground_color"],"foreground_color"));
+   if(a.ContainsKey("gradient_mode"))NativeSet(bg,"GradientMode",S(a,"gradient_mode"));
+   if(a.ContainsKey("gradient_orientation"))NativeSet(bg,"GradientOrientation",S(a,"gradient_orientation"));
+   if(a.ContainsKey("opacity"))NativeSet(bg,"Opacity",Convert.ToInt32(BatchNumber(a["opacity"],"opacity",0,100,true)));
+  }
+  static Dictionary<string,object> BackgroundDescription(object model) {
+   var bg=Member(model,"WindowBackground");
+   return Obj("fill_mode",Convert.ToString(Member(bg,"BackgroundFillMode")),"background_color",Convert.ToString(Member(bg,"BackgroundColor")),"foreground_color",Convert.ToString(Member(bg,"ForegroundColor")),"gradient_mode",Convert.ToString(Member(bg,"GradientMode")),"gradient_orientation",Convert.ToString(Member(bg,"GradientOrientation")),"opacity",Member(bg,"Opacity"));
   }
   static string BackupPageFile(string file) {
    Within(file);if(!File.Exists(file))throw new FileNotFoundException("The page file is missing",file);
@@ -289,6 +356,8 @@ namespace FStudioMcp {
     int width=PageDimension(a,"width",Convert.ToInt32(Member(model,"Width"))),height=PageDimension(a,"height",Convert.ToInt32(Member(model,"Height")));
     if(width>Convert.ToInt32(Member(model,"MaxWidthValue"))||height>Convert.ToInt32(Member(model,"MaxHeightValue")))throw new ArgumentException("Page size exceeds the native model bounds");
     NativeSet(model,"Width",width);NativeSet(model,"Height",height);
+    if(HasPopupArgs(a))ApplyPopupSettings(model,a);
+    if(a.ContainsKey("background_color"))ApplyBackgroundSettings(model,Obj("background_color",a["background_color"]));
     return RegisterBasicPage(service,manager,model,null);
    }
    if(op=="page_add_language"){
@@ -507,7 +576,7 @@ namespace FStudioMcp {
     CallNative(cfg,"SaveToFile",levelFile);
     return Obj("level",level,"description",Member(created,"Description"),"password_set",a.ContainsKey("password"),"count_after",((IEnumerable)Member(cfg,"UserLevelInfos")).Cast<object>().Count(),"file",levelFile);
    }
-   if(op!="page_open"&&op!="page_rename"&&op!="page_copy"&&op!="page_delete")throw new ArgumentException("Unknown native page operation: "+op);
+   if(op!="page_open"&&op!="page_rename"&&op!="page_copy"&&op!="page_delete"&&op!="page_configure_popup"&&op!="page_set_background")throw new ArgumentException("Unknown native page operation: "+op);
    Guid uuid;if(!Guid.TryParse(S(a,"uuid"),out uuid))throw new ArgumentException("uuid must be a page UUID returned by pages_list");
    var information=CallNative(manager,"GetWindow",uuid);var settings=Member(information,"Settings");RequireBasicPage(settings);
    if(op=="page_open"){
@@ -516,7 +585,34 @@ namespace FStudioMcp {
     return Obj("page",PageDescription(service,information),"show_settings",false,"execution_mode",ExecutionMode);
    }
    if(op=="page_delete")return DeleteBasicPage(service,manager,information);
-   object view;var source=PageModel(service,settings,out view);string newName=PageName(a);
+   object view;var source=PageModel(service,settings,out view);
+   if(op=="page_configure_popup"){
+    if(!HasPopupArgs(a))throw new ArgumentException("Provide at least one popup setting to update");
+    if(view!=null){
+     var transaction=BeginModelChange(view,"MCP: configure popup");
+     try{ApplyPopupSettings(source,a);CallNative(transaction,"Commit");}
+     catch{CallNative(transaction,"Abort");throw;}
+     return Obj("page",PageDescription(service,information),"popup",PopupDescription(source),"saved",false,"native_undo_transaction",true,"persistence","save_project_to_persist");
+    }
+    string popFile=PageFile(source),popBackup=BackupPageFile(popFile);
+    try{ApplyPopupSettings(source,a);CallNative(source,"SaveToFile");PublishPageSettings(manager,source);}
+    catch(Exception e){File.Copy(popBackup,popFile,true);NativeSet(information,"Settings",settings);throw new InvalidOperationException("Closed-page popup configuration failed; restored page file from "+popBackup,e);}
+    return Obj("page",PageDescription(service,information),"popup",PopupDescription(source),"saved",true,"backup",popBackup,"native_undo_transaction",false);
+   }
+   if(op=="page_set_background"){
+    if(!HasBackgroundArgs(a))throw new ArgumentException("Provide at least one background setting to update");
+    if(view!=null){
+     var transaction=BeginModelChange(view,"MCP: set page background");
+     try{ApplyBackgroundSettings(source,a);CallNative(transaction,"Commit");}
+     catch{CallNative(transaction,"Abort");throw;}
+     return Obj("page",PageDescription(service,information),"background",BackgroundDescription(source),"saved",false,"native_undo_transaction",true,"persistence","save_project_to_persist");
+    }
+    string bgFile=PageFile(source),bgBackup=BackupPageFile(bgFile);
+    try{ApplyBackgroundSettings(source,a);CallNative(source,"SaveToFile");PublishPageSettings(manager,source);}
+    catch(Exception e){File.Copy(bgBackup,bgFile,true);NativeSet(information,"Settings",settings);throw new InvalidOperationException("Closed-page background configuration failed; restored page file from "+bgBackup,e);}
+    return Obj("page",PageDescription(service,information),"background",BackgroundDescription(source),"saved",true,"backup",bgBackup,"native_undo_transaction",false);
+   }
+   string newName=PageName(a);
    if(op=="page_copy"){
     var dto=DeepCopyPageDto(source);var identities=new List<Dictionary<string,object>>();RefreshCopiedPageIdentities(dto,identities);
     var basic=Enum.Parse(Native("Flexem.Studio.Hmi.Window.WindowType"),"Basic");
@@ -584,12 +680,11 @@ namespace FStudioMcp {
    var actionName=action.GetType().FullName;
    NativeSet(action,"ExecutionCondition","Action");
    NativeSet(action,"Action","KeyDown");
-   var capProperty=action.GetType().GetProperty("TransferCapacity");
-   var capForName=capProperty==null?null:capProperty.GetValue(action,null);
-   if(capForName!=null){NativeSet(capForName,"Type","Constant");NativeSet(capForName,"Constant",1);NativeSet(capForName,"Enable",true);}
    var devicesSvc=Member(PageServices(),"DeviceService");
    if(actionType=="DataTransfer"){
     NativeSet(action,"Function","DataTransfer");
+    var capVar=Activator.CreateInstance(Native("Flexem.Studio.Hmi.Models.Components.Common.Variable.VariableData"),new object[]{MakeConstantVariableDto(1)});
+    NativeSet(action,"TransferCapacity",capVar);
     var dtEnum=Enum.Parse(Native("Flexem.Studio.Hmi.DataType"),"UInt16");
     var srcFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,dtEnum,true);
     NativeSet(srcFactory,"DataType","UInt16");

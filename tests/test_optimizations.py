@@ -225,7 +225,7 @@ class ServerOptimizationTests(unittest.TestCase):
             # 模拟宿主在线返回完整上下文
             service.visible.request.side_effect = None
             service.visible.request.return_value = {
-                'pid': 1234, 'version': '1.0.0-rc', 'workspace': str(ws.resolve()), 'features': ['concurrent_pipe']
+                'pid': 1234, 'version': '1.1.0-rc', 'workspace': str(ws.resolve()), 'features': ['concurrent_pipe']
             }
             service.visible.read.side_effect = [
                 {'project': str(pdir / 'demo.fsprj')},

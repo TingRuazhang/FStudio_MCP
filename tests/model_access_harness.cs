@@ -172,7 +172,7 @@ namespace FStudioMcp {
      var scope=new DrawingDraft();var a=NewGraphic(1);var b=NewGraphic(2);var aid=Handle(a,scope);var bid=Handle(b,scope);
      var result=(Dictionary<string,object>)ModelOperation(Obj("op","apply_members","refs",new object[]{aid,bid},"properties",new object[]{Obj("member","Position.Width","value",12),Obj("member","Position.Height","value",24)}));
      Check(((object[])result["results"]).Length==4&&a.Position.Width==12&&b.Position.Height==24,"apply expansion result");
-     Fails(delegate{ApplyModelProperties(Obj("refs",Enumerable.Repeat<object>(aid,51).ToArray(),"properties",new object[]{Obj("member","Position.Width","value",3),Obj("member","Position.Height","value",3)}));},"100");Check(a.Position.Width==12,"over-limit mutated");
+     Fails(delegate{ApplyModelProperties(Obj("refs",Enumerable.Repeat<object>(aid,101).ToArray(),"properties",new object[]{Obj("member","Position.Width","value",3),Obj("member","Position.Height","value",3)}));},"200");Check(a.Position.Width==12,"over-limit mutated");
     });
     Run("invalid empty and private paths fail clearly",delegate{
      var graphic=NewGraphic(3);var id=Handle(graphic,new DrawingDraft());
@@ -201,8 +201,8 @@ namespace FStudioMcp {
     });
     Run("batch shape and read count limits",delegate{
      var graphic=NewGraphic(2);var id=Handle(graphic,new DrawingDraft());var request=Obj("ref",id,"member","Position.Width");
-     var result=(Dictionary<string,object>)ReadModelMembers(Obj("reads",Enumerable.Repeat<object>(request,100).ToArray()));Check(((object[])result["results"]).Length==100,"100 reads supported");
-     Fails(delegate{ReadModelMembers(Obj("reads",Enumerable.Repeat<object>(request,101).ToArray()));},"100");Fails(delegate{ReadModelMembers(Obj("reads",new object[0]));},"1 and 100");
+     var result=(Dictionary<string,object>)ReadModelMembers(Obj("reads",Enumerable.Repeat<object>(request,200).ToArray()));Check(((object[])result["results"]).Length==200,"200 reads supported");
+     Fails(delegate{ReadModelMembers(Obj("reads",Enumerable.Repeat<object>(request,201).ToArray()));},"200");Fails(delegate{ReadModelMembers(Obj("reads",new object[0]));},"1 and 200");
      Fails(delegate{ReadModelMembers(Obj("reads","invalid"));},"array");Fails(delegate{SetModelProperties(Obj("changes",new object[]{Obj("ref",id,"member","Position.Width")}));},"value");
     });
     Run("batch writes require an owned page or draft",delegate{

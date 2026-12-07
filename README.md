@@ -4,19 +4,19 @@
 
 通过 MCP（Model Context Protocol）把 AI 客户端（Antigravity、Codex、Claude Code 等）接到本机安装的 **FStudio 3**，用大白话描述需求，就能自动建工程、画页面、绑寄存器、保存、后台编译并截图预览。
 
-- **当前版本**：`V1.0.0 rc`（[前往 Release 下载技能与源码包](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.0.0-rc)）
-- **工具数量**：88 个 MCP 工具
+- **当前版本**：`V1.1.0 RC`（[前往 Release 下载技能与源码包](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc)）
+- **工具数量**：116 个 MCP 工具
 - **开源协议**：[MIT 许可证](LICENSE)（允许商用、修改和分发，须保留版权声明）
 
 ---
 
 ## 它能帮你做什么？
 
-- **一呼看清工程现状**：`fstudio_session_overview` 一次查完工作区工程、宿主状态、屏幕型号、页面清单、活动页控件数，以及本地设备 ID 和已启用的 Modbus RTU 串口。
-- **批量画界面，不一个个慢慢点**：`fstudio_canvas_create_many` 一次创建 1～30 个控件，支持复用配色/字号预设（`presets`）和控件短名（直接写 `StaticTextTool`、`NumericCharTool`、`SwitchTool`），还能**一步顺带配好**本地寄存器、Modbus RTU 4X 地址、数值倍率、上下限、位开关和切页动作。
-- **批量查、改、删，全支持原生撤销**：按名字前缀/类型筛选控件并顺带读属性（`fstudio_canvas_snapshot`），一次批量修改多达 100 个属性（`fstudio_model_apply_many` / `fstudio_model_set_many`），一键批量删除旧控件（`fstudio_canvas_remove_many`）。
-- **常用工程配置全覆盖**：页面新建/重命名/复制/删除、打开公共页、导入图片（支持自动补齐 `<PictureOrigin>File</PictureOrigin>` 过编译）、多语言、用户权限、采样组、趋势绑定、定时器与数据传输。
-- **后台隔离编译 + 离线模拟预览**：在独立后台桌面编译已保存的工程快照，不覆盖编辑器内容、不抢占窗口焦点；编译通过后可直接复用产物启动官方离线模拟器（`SimPlc`）并自动截图验收。
+- **一呼看清工程现状**：`fstudio_session_overview` 一次查完工作区工程、宿主状态、屏幕型号、页面清单、活动页控件数，以及本地设备 ID、Modbus RTU 串口和 Modbus TCP 网口从站。
+- **批量画界面 + 一步配完样式、地址与动作**：`fstudio_canvas_create_many` 一次创建 **1～80 个控件**（支持最多 30 套 `presets` 和控件短名），还能**一步配完**本地/Modbus RTU/TCP 地址、数值倍率、上下限、位/切页/加减开关，以及开关与指示灯（`SwitchTool` `IsIndicator=true`）的多状态标签文字（`switch_labels`/`switch_label_style`）、状态配色（`switch_colors`）与指示地址（`switch_indicator`）。
+- **批量查、改、对齐、克隆、调层级与内联体检**：按名字前缀/类型筛选控件并顺带读属性及 `z_index`（`fstudio_canvas_snapshot` 支持 `audit: true, audit_overlaps: true` 内联布局体检）；一次改多达 **200 个属性**（`fstudio_model_apply_many` / `fstudio_model_set_many`）；一键**对齐/等距/等尺寸/平移**（`fstudio_canvas_layout`）；一键**原地平铺克隆**（`fstudio_canvas_duplicate`）；一键调层级（`fstudio_canvas_reorder`）；一键批量删（`fstudio_canvas_remove_many`）。
+- **全套工程与外设配置**：一键配串口 Modbus RTU 主站与网口 Modbus TCP 从站（`fstudio_port_*`）、弹窗与页面背景/渐变设置（`fstudio_page_configure_popup` / `fstudio_page_set_background`）、多语言文本库（`fstudio_textlib_*`）、符号地址标签（`fstudio_label_*`）、C 宏脚本（`fstudio_macro_*`）、位/字报警库（`fstudio_alarm_*`），以及图片导入、多语言、用户权限、采样组、趋势绑定、定时器与数据传输。
+- **长连接高速通信 + 一键保存编译 + 离线模拟**：客户端与宿主通过 Keep-Alive 命名管道通信；`fstudio_save_and_build` 一步完成保存、后台隔离编译并等到终态，通过后直接复用产物启动官方离线模拟器（`SimPlc`）截图验收。
 - **配套实战技能包（`Fstudio_skills`）**：内置大白话操作指南、常用控件“拿来即改”JSON 配方，以及零配置自动查越界/重名/对齐/重叠的布局体检脚本 `check_layout.py`。
 
 ### 你可以这样直接吩咐 AI
@@ -96,7 +96,7 @@ cd C:\MCP\FStudio_MCP
 - **方式 A（已有仓库）**：直接把仓库里的 `skills\fstudio-skills` 复制到客户端技能目录：
   - Antigravity：`~/.gemini/config/skills/fstudio-skills`
   - Codex：`~/.codex/skills/fstudio-skills`
-- **方式 B（一键下载一体包）**：前往 [V1.0.0 rc Release](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.0.0-rc) 下载 `Fstudio_skills.zip`（内含完整技能文档和 `mcp/` 源码），解压后按 [安装与接入说明](skills/fstudio-skills/references/bundled-mcp.md) 运行 `scripts\setup_mcp.ps1` 即可。
+- **方式 B（一键下载一体包）**：前往 [V1.1.0 RC Release](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc) 下载 `Fstudio_skills.zip`（内含完整技能文档和 `mcp/` 源码），解压后按 [安装与接入说明](skills/fstudio-skills/references/bundled-mcp.md) 运行 `scripts\setup_mcp.ps1` 即可。
 
 ---
 
@@ -110,7 +110,7 @@ cd C:\MCP\FStudio_MCP
 | **2. 查控件与定位** | `fstudio_drawing_tools`、`fstudio_canvas_snapshot` | 查支持的控件短名与属性枚举；按名字前缀/类型找控件并顺带读出属性值 |
 | **3. 批量画/改/删** | `fstudio_canvas_create_many`、`fstudio_model_apply_many`、`fstudio_model_set_many`、`fstudio_canvas_remove_many` | 批量新建支持短名、预设和内联地址/倍率/限值/开关动作；生僻控件走 `canvas_prepare` 试水 |
 | **4. 布局体检** | `skills/fstudio-skills/scripts/check_layout.py` | `--auto-audit` 零配置查越界/未命名/重名/重叠，或用 `--plan` 精准查对齐和间距 |
-| **5. 保存与编译** | `fstudio_visible_save` → `fstudio_build_start` → `fstudio_build_status(wait_seconds=20)` | 先保存再隔离编译，核实 `compiler_success=true` 和 `cleanup_complete=true` |
+| **5. 保存与编译** | `fstudio_save_and_build(wait_seconds=60)`（或 `fstudio_build_status`） | 一步保存并隔离编译，核实 `compiler_success=true` 和 `cleanup_complete=true` |
 | **6. 离线预览截图** | `fstudio_simulate_compiled` → `fstudio_simulator_capture` → `fstudio_simulator_close` | 直接复用成功编译产物启动官方离线预览，截完图正常关窗与关闭辅助进程 |
 
 > 常用控件的现成 JSON 模板见 [常用控件速查配方](skills/fstudio-skills/references/recipes.md)，更多排障与原生避坑见 [FStudio 避坑大全](skills/fstudio-skills/references/fstudio-native.md) 和 [报错排查指南](skills/fstudio-skills/references/call-troubleshooting.md)。
@@ -163,7 +163,7 @@ python package-skill.py
 
 ```text
 FStudio_MCP/
-├── server.py                     # MCP 协议入口、88 个工具注册与参数校验
+├── server.py                     # MCP 协议入口、116 个工具注册与参数校验
 ├── canvas_spec.py                # 批量声明展开、短工具名补全与预设合并
 ├── visible_host.py               # Windows 命名管道宿主客户端与等待封装
 ├── isolated_*.py / build_snapshot.py / desktop_process.py  # 快照与后台隔离编译
@@ -171,7 +171,7 @@ FStudio_MCP/
 ├── build.ps1 / install-visible-host.ps1  # 一键构建与本地插件部署脚本
 ├── skills/fstudio-skills/        # 配套通俗化技能文档、控件配方与 check_layout.py
 ├── package-skill.py              # 白名单打包 Fstudio_skills.zip
-├── tests/                        # 40 项自动化回归与 C# 契约测试
+├── tests/                        # 57 项自动化回归与 C# 契约测试
 ├── docs/                         # 技术专题说明文档
 └── mcp.example.json              # 客户端配置示例
 ```

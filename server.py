@@ -27,14 +27,17 @@ from build_snapshot import input_manifest
 
 HERE = Path(__file__).resolve().parent
 # MCP 初始化返回的 API 版本与本轮原生宿主保持一致；不据此假定当前进程已经加载匹配 DLL。
-API_VERSION = '1.0.0-rc'
+API_VERSION = '1.1.0-rc'
 NAMESPACE = '{http://schemas.flexem.com/fs/model/1}'
 SUPPORTED_PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 DEFAULT_BIN = Path(r'C:\Program Files (x86)\Flexem\FStudio 3.x\Bin')
 
 
 def schema(props=None, required=()):
-    return {'type': 'object', 'properties': props or {}, 'required': list(required), 'additionalProperties': False}
+    spec = {'type': 'object', 'properties': props or {}, 'additionalProperties': False}
+    if required:
+        spec['required'] = list(required)
+    return spec
 
 
 STR = {'type': 'string', 'minLength': 1, 'maxLength': 512}
@@ -45,6 +48,16 @@ PAGE_UUID = {'type': 'string', 'pattern': '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-
 PAGE_NAME = {'type': 'string', 'minLength': 1, 'maxLength': 512, 'pattern': r'^(?=.*\S)[^\x00-\x1f\x7f-\x9f]+$'}
 PAGE_DIMENSION = {'type': 'integer', 'minimum': 1, 'maximum': 2147483647}
 WAIT_SECONDS = {'type': 'number', 'minimum': 0, 'maximum': 30}
+DATA_TYPES = ['UInt16', 'Int16', 'UInt32', 'Int32', 'BCD16', 'BCD32', 'Single', 'Double', 'Hex16', 'Hex32', 'Binary16', 'Binary32', 'OCT16', 'OCT32', 'UInt64', 'Int64']
+POPUP_FIELDS = {
+    'is_popup': {'type': 'boolean'},
+    'popup_position': {'type': 'string', 'enum': ['Center', 'Custom']},
+    'popup_x': {'type': 'integer', 'minimum': 0, 'maximum': 16384},
+    'popup_y': {'type': 'integer', 'minimum': 0, 'maximum': 16384},
+    'show_title_bar': {'type': 'boolean'},
+    'show_close_button': {'type': 'boolean'},
+    'is_monopolistic': {'type': 'boolean'},
+}
 TRANSMISSION_ARGS = {key: {'type': 'integer', 'minimum': 1 if key in ('count', 'cycle') else 0, 'maximum': 2147483647 if key in ('count', 'cycle') else 4294967295} for key in ('trigger_address', 'source_address', 'target_address', 'count', 'cycle')}
 TRANSMISSION_REQUIRED = list(TRANSMISSION_ARGS)
 TRANSMISSION_ARGS.update(data_type={'type': 'string', 'enum': ['Word', 'Bit']}, direction={'type': 'string', 'enum': ['OneWay', 'TwoWay']}, conflict_priority={'type': 'string', 'enum': ['SourceAddress', 'TargetAddress']}, direction_control_address={'type': 'integer', 'minimum': 0, 'maximum': 4294967295})
@@ -117,7 +130,7 @@ TOOLS += [
     tool('fstudio_model_set', '修改单个公开模型属性（支持点路径），value 为标量或兼容 $ref。多项修改优先 model_set_many。需保存持久化。', schema({'ref':STR,'member':STR,'value':{}},['ref','member','value']), False),
     tool('fstudio_model_call', '调用模型公开方法（重载时传 inspect 得到的 signature，拒绝 UI/弹窗方法）。', schema({'ref':STR,'method':STR,'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['ref','method']), False),
     tool('fstudio_model_create', '调用原生 Flexem.Studio 类型的静态工厂 CreateAsChild/Create/CreateNew，返回对象句柄。', schema({'type':STR,'method':{'type':'string','enum':['CreateAsChild','Create','CreateNew']},'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['type','method']), False),
-    tool('fstudio_model_set_many', '一次批量修改同页或同草稿的 1..100 个点路径属性（单原生撤销事务，全量预检，失败回滚）。需保存持久化。', schema({'changes':{'type':'array','minItems':1,'maxItems':100,'items':schema({'ref':STR,'member':STR,'value':{}},['ref','member','value'])}},['changes']), False),
+    tool('fstudio_model_set_many', '一次批量修改同页或同草稿的 1..200 个点路径属性（单原生撤销事务，全量预检，失败回滚）。需保存持久化。', schema({'changes':{'type':'array','minItems':1,'maxItems':200,'items':schema({'ref':STR,'member':STR,'value':{}},['ref','member','value'])}},['changes']), False),
 ]
 TOOLS += [
     tool('fstudio_canvas_prepare', '在后台准备单个控件草稿（不弹窗、不上画布），tool 支持短名如 StaticTextTool。用 model_set 编辑后调 canvas_commit 或 canvas_discard。常见控件优先用 canvas_create_many。', schema({'tool':STR,'tool_properties':{'type':'object','additionalProperties':{}}},['tool']), False),
@@ -152,7 +165,7 @@ TOOLS += [
     tool('fstudio_canvas_configure_bit_switch', '为空动作列表 SwitchInfo 初始化 KeyDown 本地位开关动作（On/Off/Switch + 本地位地址，单撤销事务）。需保存持久化。', schema({'ref':STR,'action':{'type':'string','enum':['On','Off','Switch']},'address':{'type':'integer','minimum':0,'maximum':4294967295}},['ref','action','address']), False),
     tool('fstudio_build_cancel', '请求取消隔离编译 build_id，之后继续查 build_status 直到终态且 cleanup_complete=true。', schema({'build_id':BUILD_ID},['build_id']), False),
     tool('fstudio_pages_list', '列出当前工程所有页面（类型、UUID、ID、分辨率、路径、打开与脏状态）。后台修改仅支持非保留 Basic 页。', schema()),
-    tool('fstudio_page_create', '后台新建并保存一个 Basic 业务页（不自动打开、不弹窗），可选宽高须在型号范围内。', schema({'name':PAGE_NAME,'kind':{'type':'string','enum':['Basic'],'default':'Basic'},'width':PAGE_DIMENSION,'height':PAGE_DIMENSION},['name']), False),
+    tool('fstudio_page_create', '后台新建并保存一个 Basic 业务页（不自动打开、不弹窗），可选宽高、弹窗设置及底色 background_color(#AARRGGBB)。', schema(dict({'name':PAGE_NAME,'kind':{'type':'string','enum':['Basic'],'default':'Basic'},'width':PAGE_DIMENSION,'height':PAGE_DIMENSION,'background_color':{'type':'string','pattern':'^#[0-9A-Fa-f]{8}$'}}, **POPUP_FIELDS),['name']), False),
     tool('fstudio_page_open', '按 pages_list 的 UUID 在后台打开或激活非保留 Basic 业务页（不弹属性窗）。', schema({'uuid':PAGE_UUID},['uuid']), False),
     tool('fstudio_page_timer_add', '向活动 Basic 页 TimerList 添加本地位触发定时任务（cycle 单位 100ms，10=1 秒，单撤销事务）。需保存持久化。', schema({'trigger_address':{'type':'integer','minimum':0,'maximum':4294967295},'target_address':{'type':'integer','minimum':0,'maximum':4294967295},'cycle':{'type':'integer','minimum':1,'maximum':2147483647},'action':{'type':'string','enum':['SetON','SetOFF','CycleSwitch']}},['trigger_address','target_address','cycle','action']), False),
     tool('fstudio_page_rename', '按 UUID 重命名非保留 Basic 页（已打开页走撤销事务需保存；未打开页自动备份并立即保存）。', schema({'uuid':PAGE_UUID,'name':PAGE_NAME},['uuid','name']), False),
@@ -194,6 +207,42 @@ SWITCH_ACTION_SPEC = schema({
     'source_address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
     'target_address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
 }, ['action_type'])
+WINDOW_SWITCH_SPEC = schema({
+    'oper_type': {'type': 'string', 'enum': ['Switch', 'Close', 'Popup', 'Return', 'ControlBar', 'BackHome', 'RevokeSwitch']},
+    'window_uuid': PAGE_UUID,
+    'trigger': {'type': 'string', 'enum': ['KeyDown', 'KeyUp']},
+    'auto_popup_password': {'type': 'boolean'},
+}, ['oper_type'])
+WORD_SWITCH_SPEC = schema({
+    'mode': {'type': 'string', 'enum': ['Constant', 'Add', 'Subtract']},
+    'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+    'value': {'type': 'number'},
+    'min_value': {'type': 'number'},
+    'max_value': {'type': 'number'},
+    'loop': {'type': 'string', 'enum': ['None', 'ForwardLoop', 'ReverseLoop']},
+    'data_type': {'type': 'string', 'enum': DATA_TYPES},
+    'device_id': PAGE_UUID,
+    'station': {'type': 'integer', 'minimum': 1, 'maximum': 247},
+    'trigger': {'type': 'string', 'enum': ['KeyDown', 'KeyUp']},
+}, ['mode', 'address', 'value'])
+ARGB_COLOR = {'type': 'string', 'pattern': '^#[0-9A-Fa-f]{8}$'}
+SWITCH_LABEL_STYLE = schema({
+    'font_size': {'type': 'number', 'minimum': 8, 'maximum': 120},
+    'color': ARGB_COLOR,
+    'bold': {'type': 'boolean'},
+    'font_name': STR,
+    'horizontal_alignment': {'type': 'string', 'enum': ['Left', 'Center', 'Right']},
+    'vertical_alignment': {'type': 'string', 'enum': ['Top', 'Center', 'Bottom']},
+})
+SWITCH_INDICATOR_SPEC = schema({
+    'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+    'mode': {'type': 'string', 'enum': ['Bit', 'Word']},
+    'device_id': PAGE_UUID,
+    'station': {'type': 'integer', 'minimum': 1, 'maximum': 247},
+    'bit': {'type': 'integer', 'minimum': 0, 'maximum': 15},
+    'data_type': {'type': 'string', 'enum': DATA_TYPES},
+    'negative_logic': {'type': 'boolean'},
+}, ['address'])
 CANVAS_PRESET_FIELDS = {
     'tool': STR,
     'tool_properties': {'type': 'object', 'maxProperties': 20, 'additionalProperties': {}},
@@ -202,29 +251,53 @@ CANVAS_PRESET_FIELDS = {
         'member': MEMBER_PATH, 'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295}
     }, ['member', 'address'])},
     'modbus_rtu_addresses': {'type': 'array', 'maxItems': 8, 'items': MODBUS_RTU_ENTRY},
+    'modbus_tcp_addresses': {'type': 'array', 'maxItems': 8, 'items': MODBUS_RTU_ENTRY},
     'numeric_zoom': NUMERIC_ZOOM_SPEC,
     'numeric_limits': NUMERIC_LIMITS_SPEC,
     'bit_switch': BIT_SWITCH_SPEC,
     'switch_action': SWITCH_ACTION_SPEC,
+    'window_switch': WINDOW_SWITCH_SPEC,
+    'word_switch': WORD_SWITCH_SPEC,
+    'switch_labels': {},
+    'switch_label_style': SWITCH_LABEL_STYLE,
+    'switch_colors': {'type': 'array', 'minItems': 1, 'maxItems': 32, 'items': {}},
+    'switch_indicator': SWITCH_INDICATOR_SPEC,
     'text': {'type': 'string', 'maxLength': 4096}, 'text_style': CANVAS_STYLE,
 }
 CANVAS_WIDGET = schema(dict(CANVAS_PRESET_FIELDS, name=KEY, preset=KEY, x=NUM, y=NUM,
     width={'type': 'number', 'minimum': 1, 'maximum': 16384},
     height={'type': 'number', 'minimum': 1, 'maximum': 16384}), ['name', 'x', 'y', 'width', 'height'])
+_TOOL_WIDGET_SUMMARY = schema({
+    'name': KEY, 'preset': KEY, 'tool': STR,
+    'x': NUM, 'y': NUM, 'width': {'type': 'number', 'minimum': 1, 'maximum': 16384},
+    'height': {'type': 'number', 'minimum': 1, 'maximum': 16384},
+    'tool_properties': {'type': 'object', 'maxProperties': 20},
+    'properties': {'type': 'array', 'maxItems': 60},
+    'local_addresses': {'type': 'array', 'maxItems': 8},
+    'modbus_rtu_addresses': {'type': 'array', 'maxItems': 8},
+    'modbus_tcp_addresses': {'type': 'array', 'maxItems': 8},
+    'numeric_zoom': {'type': 'object'}, 'numeric_limits': {'type': 'object'},
+    'bit_switch': {'type': 'object'}, 'switch_action': {'type': 'object'},
+    'window_switch': {'type': 'object'}, 'word_switch': {'type': 'object'},
+    'switch_labels': {}, 'switch_label_style': {'type': 'object'},
+    'switch_colors': {'type': 'array', 'maxItems': 32}, 'switch_indicator': {'type': 'object'},
+    'text': {'type': 'string', 'maxLength': 4096}, 'text_style': {'type': 'object'},
+}, ['name', 'x', 'y', 'width', 'height'])
 TOOLS += [
-    tool('fstudio_model_get_many', '一次批量读取 1..100 个点路径属性或显式集合页（集合默认仅返句柄，传 index/offset 才展开）。',
-         schema({'reads': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': MODEL_READ}}, ['reads'])),
-    tool('fstudio_model_apply_many', '把同一组点路径属性应用到同页或同草稿多个句柄（展开<=100 项，单撤销事务，失败回滚）。需保存持久化。',
-         schema({'refs': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': STR},
-                 'properties': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': PROPERTY_VALUE}}, ['refs', 'properties']), False),
-    tool('fstudio_canvas_snapshot', '紧凑回读当前页顶层控件（名称/UUID/句柄/类型/实际边界），支持 page_uuid 守卫、names/name_prefix/types 筛选及 members(最多 10 个点路径)顺带回读属性值。不含继承公共页与组内子项。',
+    tool('fstudio_model_get_many', '一次批量读取 1..200 个点路径属性或显式集合页（集合默认仅返句柄，传 index/offset 才展开）。',
+         schema({'reads': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': MODEL_READ}}, ['reads'])),
+    tool('fstudio_model_apply_many', '把同一组点路径属性应用到同页或同草稿多个句柄（展开<=200 项，单撤销事务，失败回滚）。需保存持久化。',
+         schema({'refs': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': STR},
+                 'properties': {'type': 'array', 'minItems': 1, 'maxItems': 200, 'items': PROPERTY_VALUE}}, ['refs', 'properties']), False),
+    tool('fstudio_canvas_snapshot', '紧凑回读当前页顶层控件（含坐标、z_index），支持 page_uuid、names/name_prefix/types 筛选、members 顺带读值及 audit/audit_overlaps 内联布局体检。',
          schema({'page_uuid': PAGE_UUID, 'names': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': STR},
                  'name_prefix': STR, 'types': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': STR},
                  'members': {'type': 'array', 'minItems': 1, 'maxItems': 10, 'items': MEMBER_PATH},
+                 'audit': {'type': 'boolean'}, 'audit_overlaps': {'type': 'boolean'},
                  'offset': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}})),
-    tool('fstudio_canvas_create_many', '在当前 Basic 页一次创建 1..30 个控件（单撤销组）。tool 支持短名如 StaticTextTool/NumericCharTool；支持 presets、properties、local_addresses、modbus_rtu_addresses、numeric_zoom、numeric_limits、bit_switch、switch_action 及静态文字 text/text_style（文字须非空白）。拒绝重名（非 upsert），检查 bounds_adjusted 后保存。',
-         schema({'page_uuid': PAGE_UUID, 'widgets': {'type': 'array', 'minItems': 1, 'maxItems': 30, 'items': CANVAS_WIDGET},
-                 'presets': {'type': 'object', 'maxProperties': 20, 'additionalProperties': schema(CANVAS_PRESET_FIELDS)}}, ['widgets']), False),
+    tool('fstudio_canvas_create_many', '在当前 Basic 页一次创建 1..80 个控件（单撤销组）。支持短名、presets，并可一步配完地址、倍率/限值、bit/window/word_switch、switch_labels/colors/indicator 及 text/text_style。拒绝重名，检查 bounds_adjusted 后保存。',
+         schema({'page_uuid': PAGE_UUID, 'widgets': {'type': 'array', 'minItems': 1, 'maxItems': 80, 'items': _TOOL_WIDGET_SUMMARY},
+                 'presets': {'type': 'object', 'maxProperties': 30, 'additionalProperties': {'type': 'object'}}}, ['widgets']), False),
 ]
 BY_NAME = {t['name']: t for t in TOOLS}
 
@@ -249,6 +322,90 @@ for _preview_tool in [
 ]:
     TOOLS.append(_preview_tool)
     BY_NAME[_preview_tool['name']]=_preview_tool
+for _extra_tool in [
+    tool('fstudio_canvas_configure_window_switch', '为空动作列表 SwitchInfo 配好窗口操作（Switch/Close/Popup/Return/BackHome 等），自动校验目标页 UUID。需保存持久化。',
+         schema({'ref': STR, 'oper_type': {'type': 'string', 'enum': ['Switch', 'Close', 'Popup', 'Return', 'ControlBar', 'BackHome', 'RevokeSwitch']},
+                 'window_uuid': PAGE_UUID, 'trigger': {'type': 'string', 'enum': ['KeyDown', 'KeyUp']}, 'auto_popup_password': {'type': 'boolean'}}, ['ref', 'oper_type']), False),
+    tool('fstudio_canvas_configure_word_switch', '为空动作列表 SwitchInfo 配好字写值/加/减按钮（支持本地 LW 与 Modbus RTU/TCP 4X，含上下限与循环）。需保存持久化。',
+         schema({'ref': STR, 'mode': {'type': 'string', 'enum': ['Constant', 'Add', 'Subtract']},
+                 'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295}, 'value': {'type': 'number'},
+                 'min_value': {'type': 'number'}, 'max_value': {'type': 'number'},
+                 'loop': {'type': 'string', 'enum': ['None', 'ForwardLoop', 'ReverseLoop']},
+                 'data_type': {'type': 'string', 'enum': DATA_TYPES}, 'device_id': PAGE_UUID,
+                 'station': {'type': 'integer', 'minimum': 1, 'maximum': 247}, 'trigger': {'type': 'string', 'enum': ['KeyDown', 'KeyUp']}}, ['ref', 'mode', 'address', 'value']), False),
+    tool('fstudio_canvas_reorder', '按单撤销事务调整当前页控件前后层级（to_top 置顶 / to_bottom 置底 / forward 上移 / backward 下移）。需保存持久化。',
+         schema({'ref': STR, 'action': {'type': 'string', 'enum': ['to_top', 'to_bottom', 'forward', 'backward']}, 'page_uuid': PAGE_UUID}, ['ref', 'action']), False),
+    tool('fstudio_page_configure_popup', '设置 Basic 页的弹窗属性（is_popup/popup_position/popup_x/popup_y/标题栏/关闭按钮/独占模式）。',
+         schema(dict({'uuid': PAGE_UUID}, **POPUP_FIELDS), ['uuid']), False),
+    tool('fstudio_port_list', '只读列出当前工程所有串口(COM)和网口 PLC（含 device_id、波特率、IP/端口与就绪标志）。', schema(), True),
+    tool('fstudio_port_configure_modbus_rtu', '配置并保存指定串口(如 COM1/COM2)为 Modbus RTU 主站(PLCID 4)，返回 device_id 供 4X 绑定。',
+         schema({'port_name': STR, 'enabled': {'type': 'boolean'}, 'baud': {'type': 'integer', 'enum': [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 187500]},
+                 'data_bits': {'type': 'integer', 'enum': [7, 8]}, 'stop_bits': {'type': 'integer', 'enum': [1, 2]},
+                 'parity': {'type': 'string', 'enum': ['None', 'Odd', 'Even']}, 'work_mode': {'type': 'string', 'enum': ['RS232', 'RS485_2', 'RS485_4']},
+                 'default_station': {'type': 'integer', 'minimum': 1, 'maximum': 247}, 'alias': {'type': 'string', 'maxLength': 64}}, ['port_name']), False),
+    tool('fstudio_port_add_modbus_tcp', '新增并保存一个网口 Modbus_TCP (PLCID 400) 从站连接，返回 device_id 供 4X 绑定。',
+         schema({'ip': {'type': 'string', 'pattern': r'^\d{1,3}(\.\d{1,3}){3}$'}, 'port': {'type': 'integer', 'minimum': 1, 'maximum': 65535},
+                 'default_station': {'type': 'integer', 'minimum': 1, 'maximum': 247}, 'alias': {'type': 'string', 'maxLength': 64}}, ['ip']), False),
+    tool('fstudio_port_remove_ethernet_plc', '按 device_id 删除网口 PLC 连接并保存 ConnectInfo。', schema({'device_id': PAGE_UUID}, ['device_id']), False),
+    tool('fstudio_address_configure_modbus_tcp', '将直接地址绑定到已配置的网口 Modbus_TCP (PLCID 400)：station 1..247，address 1..65536，Bit 地址传 bit 0..15。需保存持久化。',
+         schema({'ref': STR, 'device_id': PAGE_UUID, 'station': {'type': 'integer', 'minimum': 1, 'maximum': 247},
+                 'address': {'type': 'integer', 'minimum': 1, 'maximum': 65536}, 'bit': {'type': 'integer', 'minimum': 0, 'maximum': 15}}, ['ref', 'device_id', 'station', 'address']), False),
+    tool('fstudio_textlib_list', '只读列出当前工程文本库的所有条目与多状态文字。', schema(), True),
+    tool('fstudio_textlib_add', '向工程文本库新增多状态条目（statuses 可传字符串数组或 {sn, text/texts} 对象数组），立即保存。',
+         schema({'name': STR, 'statuses': {'type': 'array', 'minItems': 1, 'maxItems': 256, 'items': {}}}, ['name', 'statuses']), False),
+    tool('fstudio_textlib_remove', '按 UUID 删除文本库条目并立即保存。', schema({'id': PAGE_UUID}, ['id']), False),
+    tool('fstudio_label_list', '只读列出工程符号地址标签库（名称、地址类型、寄存器、地址与缩写）。', schema(), True),
+    tool('fstudio_label_add', '新增工程符号地址标签并绑定本地或 Modbus 4X 地址（立即保存）。',
+         schema({'name': STR, 'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+                 'address_type': {'type': 'string', 'enum': ['Bit', 'Word']}, 'data_type': {'type': 'string', 'enum': DATA_TYPES + ['Bool']},
+                 'device_id': PAGE_UUID, 'station': {'type': 'integer', 'minimum': 1, 'maximum': 247}, 'bit': {'type': 'integer', 'minimum': 0, 'maximum': 15},
+                 'description': {'type': 'string', 'maxLength': 512}, 'group': {'type': 'string', 'maxLength': 128}, 'access_right': {'type': 'integer', 'minimum': 0, 'maximum': 2}}, ['name', 'address']), False),
+    tool('fstudio_label_remove', '按 UUID 删除符号地址标签并立即保存。', schema({'id': PAGE_UUID}, ['id']), False),
+    tool('fstudio_macro_list', '只读列出工程内所有 C 宏脚本元数据。', schema(), True),
+    tool('fstudio_macro_get', '只读读取单个 C 宏（按 UUID 或名称）及其完整源码。', schema({'id_or_name': STR}, ['id_or_name']), True),
+    tool('fstudio_macro_add', '新建工程 C 宏脚本并立即保存到 HMI\\Macro\\*.cfg。',
+         schema({'name': KEY, 'source_code': {'type': 'string', 'maxLength': 262144},
+                 'macro_type': {'type': 'string', 'enum': ['CommonMacro', 'SubMacro']}, 'description': {'type': 'string', 'maxLength': 512}}, ['name', 'source_code']), False),
+    tool('fstudio_macro_update', '修改已有 C 宏的源码或描述（按 UUID 或名称）并标记需重编译，立即保存。',
+         schema({'id_or_name': STR, 'source_code': {'type': 'string', 'maxLength': 262144}, 'description': {'type': 'string', 'maxLength': 512}}, ['id_or_name']), False),
+    tool('fstudio_macro_remove', '按 UUID 或名称删除 C 宏脚本文件并保存。', schema({'id_or_name': STR}, ['id_or_name']), False),
+    tool('fstudio_alarm_list', '分页只读列出工程报警库（fs2.s3db）的报警与事件条目。',
+         schema({'group_id': {'type': 'integer', 'minimum': 0}, 'page': {'type': 'integer', 'minimum': 1}, 'page_size': {'type': 'integer', 'minimum': 1, 'maximum': 100}}), True),
+    tool('fstudio_alarm_add', '新增位/字触发报警条目到报警数据库并标记待编译（支持本地与 Modbus 4X，可选紧急度与蜂鸣器）。',
+         schema({'text': STR, 'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+                 'address_type': {'type': 'string', 'enum': ['Bit', 'Word']}, 'trigger_on': {'type': 'boolean'},
+                 'comparator': {'type': 'string', 'enum': ['Less', 'Greater', 'LessOrEqual', 'GreaterOrEqual', 'Equal', 'NotEqual']},
+                 'threshold': {'type': 'number'}, 'data_type': {'type': 'string', 'enum': DATA_TYPES},
+                 'device_id': PAGE_UUID, 'station': {'type': 'integer', 'minimum': 1, 'maximum': 247}, 'bit': {'type': 'integer', 'minimum': 0, 'maximum': 15},
+                 'group_id': {'type': 'integer', 'minimum': 1}, 'urgency': {'type': 'string', 'enum': ['HIGH_LEVEL', 'NORMAL_LEVEL', 'LOW_LEVEL']},
+                 'buzzer': {'type': 'boolean'}, 'texts': {'type': 'object', 'additionalProperties': {'type': 'string', 'maxLength': 500}}}, ['text', 'address']), False),
+    tool('fstudio_alarm_remove', '按 UUID 从报警数据库删除条目并标记待编译。', schema({'id': PAGE_UUID}, ['id']), False),
+    tool('fstudio_canvas_configure_switch_appearance', '一步配置 SwitchInfo 开关/指示灯的各状态标签文字(labels+label_style)、填充/边框颜色(colors)与状态指示寄存器(indicator)。需保存持久化。',
+         schema({'ref': STR, 'labels': {}, 'label_style': SWITCH_LABEL_STYLE,
+                 'colors': {'type': 'array', 'minItems': 1, 'maxItems': 32, 'items': {}},
+                 'indicator': SWITCH_INDICATOR_SPEC}, ['ref']), False),
+    tool('fstudio_page_set_background', '设置 Basic 页底色或渐变背景（fill_mode/background_color/foreground_color/gradient_mode/orientation/opacity）。',
+         schema({'uuid': PAGE_UUID, 'fill_mode': {'type': 'string', 'enum': ['SolidColor', 'Gradient']},
+                 'background_color': ARGB_COLOR, 'foreground_color': ARGB_COLOR,
+                 'gradient_mode': {'type': 'string', 'enum': ['BackgroundToForeground', 'ForegroundToBackground', 'BackgroundEnds', 'ForegroundEnds', 'CornerTopLeft', 'CornerTopRight', 'CornerBottomRight', 'CornerBottomLeft']},
+                 'gradient_orientation': {'type': 'string', 'enum': ['Horizontal', 'Vertical', 'DiagonalUp', 'DiagonalDown', 'CornerRadiation', 'CenterRadiation']},
+                 'opacity': {'type': 'integer', 'minimum': 0, 'maximum': 100}}, ['uuid']), False),
+    tool('fstudio_canvas_layout', '单撤销事务批量对齐(align_left/right/top/bottom/center_h/v)、等距分布(distribute_h/v)、等尺寸(same_width/height/size)或平移(offset)控件。需保存持久化。',
+         schema({'refs': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': STR},
+                 'layout_op': {'type': 'string', 'enum': ['align_left', 'align_right', 'align_top', 'align_bottom', 'center_h', 'center_v', 'distribute_h', 'distribute_v', 'same_width', 'same_height', 'same_size', 'offset']},
+                 'anchor': {'type': 'string', 'enum': ['first', 'bounds']}, 'gap': {'type': 'number', 'minimum': 0, 'maximum': 16384},
+                 'width': {'type': 'number', 'minimum': 1, 'maximum': 16384}, 'height': {'type': 'number', 'minimum': 1, 'maximum': 16384},
+                 'dx': {'type': 'number', 'minimum': -16384, 'maximum': 16384}, 'dy': {'type': 'number', 'minimum': -16384, 'maximum': 16384},
+                 'page_uuid': PAGE_UUID}, ['refs', 'layout_op']), False),
+    tool('fstudio_canvas_duplicate', '在当前页一键原地深拷贝非组控件 1..20 次并按 dx/dy 平铺（保留完整配置与样式，单撤销事务）。需保存持久化。',
+         schema({'ref': STR, 'count': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+                 'dx': {'type': 'number', 'minimum': -16384, 'maximum': 16384}, 'dy': {'type': 'number', 'minimum': -16384, 'maximum': 16384},
+                 'names': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': KEY}, 'name_prefix': KEY, 'page_uuid': PAGE_UUID}, ['ref']), False),
+    tool('fstudio_save_and_build', '一键后台保存当前工程、启动隔离编译并等至终态（默认 wait_seconds=30，最大 60），省去 save + build_start + build_status 三步调用。',
+         schema({'wait_seconds': {'type': 'number', 'minimum': 0, 'maximum': 60}}), False),
+]:
+    TOOLS.append(_extra_tool)
+    BY_NAME[_extra_tool['name']] = _extra_tool
 
 
 def validate(value, spec, at='arguments'):
@@ -282,7 +439,8 @@ def validate(value, spec, at='arguments'):
         min_i, max_i = spec.get('minItems', 0), spec.get('maxItems', 1000000)
         if not min_i <= len(value) <= max_i:
             raise ValueError(f'{at}: array length {len(value)} outside allowed range [{min_i}, {max_i}]')
-        for i, item in enumerate(value): validate(item, spec['items'], f'{at}[{i}]')
+        if 'items' in spec:
+            for i, item in enumerate(value): validate(item, spec['items'], f'{at}[{i}]')
     if typ == 'string':
         min_l, max_l = spec.get('minLength', 0), spec.get('maxLength', 1000000)
         if not min_l <= len(value) <= max_l:
@@ -757,11 +915,19 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
                 ports.append(row)
         eth = []
         for e in root.findall(f'.//{NAMESPACE}EthernetConnectionInfo/{NAMESPACE}InternetPLCInfos/{NAMESPACE}InternetPLCInfo'):
+            plc_id = int(e.findtext(NAMESPACE + 'PLCID') or '0')
+            ip = e.findtext(f'{NAMESPACE}IPAddressInputInfo/{NAMESPACE}Fixed') or ''
+            tcp_port = e.findtext(f'{NAMESPACE}IPPort/{NAMESPACE}Constant') or ''
+            use_addr_station = (e.findtext(NAMESPACE + 'UseAddressStation') or 'false').lower() == 'true'
             eth.append({
                 'alias': e.findtext(NAMESPACE + 'DeviceAlias') or '',
                 'device_id': e.findtext(NAMESPACE + 'DeviceId') or '',
-                'plc_id': int(e.findtext(NAMESPACE + 'PLCID') or '0'),
+                'plc_id': plc_id,
                 'plc_name': e.findtext(NAMESPACE + 'PLCName') or '',
+                'ip': ip,
+                'port': tcp_port,
+                'default_station': int(e.findtext(NAMESPACE + 'DefaultStation') or '1'),
+                'modbus_tcp_ready': plc_id == 400 and not use_addr_station and bool(ip),
             })
         return {
             'model': root.findtext(NAMESPACE + 'Name'),
@@ -861,14 +1027,25 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
                 {'name': 'EllipseTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.EllipseTool', 'status': 'supported', 'note': '椭圆/圆点（禁止读 EllipseInfo.Normal）'},
                 {'name': 'LineTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.LineTool', 'status': 'supported', 'note': '直线'},
                 {'name': 'NumericCharTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.NumericCharTool', 'status': 'supported', 'note': '数值显示/输入，tool_properties.OperationAttrib 可选 NumericDisplay/NumericInput'},
-                {'name': 'BitLampTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.BitLampTool', 'status': 'supported', 'note': '位状态灯'},
-                {'name': 'WordLampTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.WordLampTool', 'status': 'supported', 'note': '多状态字指示灯'},
-                {'name': 'SwitchTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SwitchTool', 'status': 'supported', 'note': '多功能开关/切页按钮，批量可用 bit_switch 或 switch_action'},
+                {'name': 'SwitchTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SwitchTool', 'status': 'supported', 'note': '按钮与状态指示灯通用控件：开关设 IsIndicator=false(默认)，指示灯设 IsIndicator=true，支持 switch_labels/colors/indicator/bit/window/word_switch'},
                 {'name': 'StaticPictureTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.StaticPictureTool', 'status': 'supported', 'note': '静态图片，配合 fstudio_import_image(repair_origin=true)'},
                 {'name': 'BarTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.BarTool', 'status': 'supported', 'note': '柱状图/扇形进度弧(Sector)，量程属性拼写为 Minimun/Maximun'},
                 {'name': 'MeterTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.MeterTool', 'status': 'supported', 'note': '指针仪表'},
                 {'name': 'TrendChartTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.TrendChartTool', 'status': 'supported', 'note': '趋势图（须先配 PauseAddress，Direction 用 LeftToRight）'},
-                {'name': 'AlarmDisplayTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.AlarmDisplayTool', 'status': 'supported', 'note': '报警显示'},
+                {'name': 'DiskCurveTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.DiskCurveTool', 'status': 'supported', 'note': '圆盘曲线（配合 fstudio_disk_bind_sampling）'},
+                {'name': 'AlertAndEventTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.AlertAndEventTool', 'status': 'supported', 'note': '报警与事件显示列表（配合 fstudio_alarm_*）'},
+                {'name': 'RecipeDisplayTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.RecipeDisplayTool', 'status': 'supported', 'note': '配方显示'},
+                {'name': 'HistoryDataTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.HistoryDataTool', 'status': 'supported', 'note': '历史数据显示'},
+                {'name': 'OperateLogTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.OperateLogTool', 'status': 'supported', 'note': '操作日志'},
+                {'name': 'QRCodeTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.QRCodeTool', 'status': 'supported', 'note': '二维码显示'},
+                {'name': 'PieChartTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.PieChartTool', 'status': 'supported', 'note': '饼图'},
+                {'name': 'XYChartTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.XYChartTool', 'status': 'supported', 'note': 'XY 曲线'},
+                {'name': 'SwitchChangeTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SwitchChangeTool', 'status': 'supported', 'note': '多状态字切换/下拉开关'},
+                {'name': 'PopupWindowTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.PopupWindowTool', 'status': 'supported', 'note': '弹出窗口容器'},
+                {'name': 'SingleSelectorTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SingleSelectorTool', 'status': 'supported', 'note': '单选列表框'},
+                {'name': 'SlidingTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SlidingTool', 'status': 'supported', 'note': '滑动输入开关'},
+                {'name': 'TableTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.TableTool', 'status': 'supported', 'note': '表格背景'},
+                {'name': 'UserRightsBrowserTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.UserRightsBrowserTool', 'status': 'supported', 'note': '用户权限浏览器'},
                 {'name': 'CameraTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.CameraTool', 'status': 'compiler_rejected'},
                 {'name': 'DataTransmissionTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.DataTransmissionTool', 'status': 'compiler_rejected'},
                 {'name': 'PipeTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.PipeTool', 'status': 'compiler_rejected'},
@@ -932,8 +1109,8 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         members = [entry['member'] for entry in properties]
         if len(set(members)) != len(members):
             raise ValueError('Duplicate property path')
-        if len(refs) * len(properties) > 100:
-            raise ValueError('Expanded batch exceeds 100 properties')
+        if len(refs) * len(properties) > 200:
+            raise ValueError('Expanded batch exceeds 200 properties')
         return self.visible.request('apply_members', refs=refs, properties=properties)
 
     def canvas_snapshot(self, **args):
@@ -1196,6 +1373,114 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
     def canvas_configure_bit_switch(self, **args):
         return self.visible.request('drawing_configure_bit_switch', **args)
 
+    def canvas_configure_window_switch(self, **args):
+        return self.visible.request('drawing_configure_window_switch', **args)
+
+    def canvas_configure_word_switch(self, **args):
+        return self.visible.request('drawing_configure_word_switch', **args)
+
+    def canvas_configure_switch_appearance(self, **args):
+        return self.visible.request('drawing_configure_switch_appearance', **args)
+
+    def page_set_background(self, **args):
+        return self.visible.request('page_set_background', **args)
+
+    def canvas_layout(self, **args):
+        return self.visible.request('drawing_layout_graphics', **args)
+
+    def canvas_duplicate(self, **args):
+        return self.visible.request('drawing_duplicate_graphic', **args)
+
+    def save_and_build(self, wait_seconds=30):
+        """一键保存当前工程并隔离编译至终态，减少 save + build_start + build_status 往返。"""
+        save_job = self.visible.request('save_project')
+        saved = self._wait_job(save_job, timeout=60)
+        state = self.visible.read('state')
+        project = (saved.get('project') if isinstance(saved, dict) else None) or (state.get('project') if isinstance(state, dict) else None)
+        if not project:
+            raise RuntimeError('No active project; cannot start build')
+        started = self.builds.start(project)
+        build_id = started['build_id']
+        budget = 30.0 if wait_seconds is None else min(max(float(wait_seconds), 0.0), 60.0)
+        if budget > 0:
+            status = self.builds.wait_status(build_id, wait_seconds=budget)
+        else:
+            status = started
+        result = dict(status)
+        result['saved'] = True
+        result['project'] = project
+        return result
+
+    def canvas_reorder(self, ref, action, page_uuid=None):
+        args = {'ref': ref, 'action': action}
+        if page_uuid is not None:
+            args['page_uuid'] = page_uuid
+        return self.visible.request('drawing_reorder_graphic', **args)
+
+    def address_configure_modbus_tcp(self, ref, device_id, station, address, bit=None):
+        """绑定直接地址到本工程已配置的网口 Modbus_TCP (PLCID 400) 从站 4X 寄存器。"""
+        arguments = {'ref': ref, 'device_id': device_id, 'station': station, 'address': address}
+        if bit is not None:
+            arguments['bit'] = bit
+        return self.visible.request('drawing_configure_modbus_tcp_address', **arguments)
+
+    def page_configure_popup(self, **args):
+        return self.visible.request('page_configure_popup', **args)
+
+    def port_list(self):
+        return self.visible.read('port_list')
+
+    def port_configure_modbus_rtu(self, **args):
+        return self.visible.request('port_configure_modbus_rtu', **args)
+
+    def port_add_modbus_tcp(self, **args):
+        return self.visible.request('port_add_modbus_tcp', **args)
+
+    def port_remove_ethernet_plc(self, device_id):
+        return self.visible.request('port_remove_ethernet_plc', device_id=device_id)
+
+    def textlib_list(self):
+        return self.visible.read('textlib_list')
+
+    def textlib_add(self, name, statuses):
+        return self.visible.request('textlib_add', name=name, statuses=statuses)
+
+    def textlib_remove(self, id):
+        return self.visible.request('textlib_remove', id=id)
+
+    def label_list(self):
+        return self.visible.read('label_list')
+
+    def label_add(self, **args):
+        return self.visible.request('label_add', **args)
+
+    def label_remove(self, id):
+        return self.visible.request('label_remove', id=id)
+
+    def macro_list(self):
+        return self.visible.read('macro_list')
+
+    def macro_get(self, id_or_name):
+        return self.visible.read('macro_get', id_or_name=id_or_name)
+
+    def macro_add(self, **args):
+        return self.visible.request('macro_add', **args)
+
+    def macro_update(self, **args):
+        return self.visible.request('macro_update', **args)
+
+    def macro_remove(self, id_or_name):
+        return self.visible.request('macro_remove', id_or_name=id_or_name)
+
+    def alarm_list(self, **args):
+        return self.visible.read('alarm_list', **args)
+
+    def alarm_add(self, **args):
+        return self.visible.request('alarm_add', **args)
+
+    def alarm_remove(self, id):
+        return self.visible.request('alarm_remove', id=id)
+
     def build_cancel(self, build_id):
         return self.builds.cancel(build_id)
 
@@ -1436,7 +1721,7 @@ def serve(service):
                 result = {'protocolVersion': version if version in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                           'capabilities': {'tools': {'listChanged':False}},
                           'serverInfo': {'name':'fstudio-dll-mcp','version':API_VERSION},
-                          'instructions':'开场先调 fstudio_session_overview 看清工程/页面/设备/宿主状态；未启动时用 fstudio_visible_start(wait_seconds=15) 一次等就绪。查控件名与属性用 fstudio_drawing_tools。定位与回读优先 fstudio_canvas_snapshot（支持 name_prefix/types/members 顺带读属性）和 fstudio_model_get_many；批量修改用 model_apply_many/model_set_many；批量删除用 canvas_remove_many。批量新建用 canvas_create_many + presets，tool 支持短名（如 StaticTextTool/NumericCharTool/SwitchTool），且支持一次配完 local_addresses、modbus_rtu_addresses、numeric_zoom、numeric_limits、bit_switch、switch_action。批量创建不是 upsert，重名会拒绝；检查 bounds_adjusted 后保存，并用 fstudio_build_start + fstudio_build_status(wait_seconds=20) 隔离编译验证。若慢操作返回 job_id，用 fstudio_visible_job(job_id, wait_seconds=15) 续查同一任务，勿重复提交写操作。'}
+                          'instructions':'开场先调 fstudio_session_overview 看清工程/页面/串口/网口设备/宿主状态；未启动时用 fstudio_visible_start(wait_seconds=15) 一次等就绪。指示灯与开关同用 SwitchTool（指示灯设 tool_properties.IsIndicator=true），批量可用 fstudio_canvas_create_many（单批最多 80 控件/30 预设，支持一键内联 switch_labels/colors/indicator、bit/window/word_switch、local/rtu/tcp 地址）。排查遮挡用 fstudio_canvas_reorder，批量对齐/等距/平移用 fstudio_canvas_layout，同页批量复制控件用 fstudio_canvas_duplicate，页面改底色用 fstudio_page_set_background，一次回读兼布局体检用 fstudio_canvas_snapshot(audit=true, audit_overlaps=true)。构建验证优先用 fstudio_save_and_build(wait_seconds=30) 一步保存并编译。若慢操作返回 job_id，用 fstudio_visible_job(job_id, wait_seconds=15) 续查。'}
             elif method == 'ping': result = {}
             elif not ready: raise ValueError('Initialize and send notifications/initialized first')
             elif method == 'tools/list': result = {'tools': TOOLS}
@@ -1467,7 +1752,9 @@ def main():
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
     service = FStudio(args.workspace, args.fstudio_bin)
     try: serve(service)
-    finally: service.native.close()
+    finally:
+        service.visible.close()
+        service.native.close()
 
 
 if __name__ == '__main__': main()

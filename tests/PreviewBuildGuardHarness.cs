@@ -56,7 +56,7 @@ public static class PreviewBuildGuardHarness {
    CheckExistingBuildDispatch("build_status");CheckExistingBuildDispatch("build_cancel");
    // Handle(health) 是同步元数据入口，不调度 UI；即使没有启动宿主也可验证版本与实际声明能力。
    var health=(Dictionary<string,object>)Invoke("Handle",Request("health"));
-   Check(Convert.ToString(health["version"])=="1.0.0-rc","Host health must report the published API version");
+   Check(Convert.ToString(health["version"])=="1.1.0-rc","Host health must report the published API version");
    var features=(string[])health["features"];
    Check(features.Distinct().Count()==features.Length,"Host features must be unique");
    Check(new[]{"drawing_configure_modbus_rtu_address","drawing_configure_numeric_zoom","drawing_configure_numeric_limits","task_simulate_compiled_offline","task_simulator_capture","task_compiled_helper_close"}.All(features.Contains),"Published features must include the generic RTU/numeric/compiled preview operations");

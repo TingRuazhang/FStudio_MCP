@@ -1,4 +1,4 @@
-"""Current-user named-pipe client for the in-process FStudio add-in."""
+"""Current-user named-pipe client (with keep-alive reuse) for the in-process FStudio add-in."""
 import ctypes
 import json
 import os
@@ -18,6 +18,13 @@ if os.name == 'nt':
     _KERNEL32.CloseHandle.argtypes = [ctypes.c_void_p]
     _KERNEL32.CloseHandle.restype = ctypes.c_int
 
+_RETRYABLE_READ_OPS = frozenset({
+    'health', 'job', 'state', 'pages_list', 'drawing_snapshot', 'drawing_state',
+    'drawing_tools', 'build_status', 'build_diagnostics', 'port_list', 'textlib_list',
+    'label_list', 'macro_list', 'macro_get', 'alarm_list', 'page_sampling_list',
+    'commands', 'output', 'inspect_object', 'read_member', 'read_members',
+})
+
 
 def _process_alive(pid):
     if _KERNEL32 is None:
@@ -29,11 +36,28 @@ def _process_alive(pid):
     return False
 
 
+def _open_pipe_stream(path):
+    if _KERNEL32 is not None:
+        deadline = time.monotonic() + 2
+        while not _KERNEL32.WaitNamedPipeW(path, max(1, int((deadline - time.monotonic()) * 1000))):
+            error = ctypes.get_last_error()
+            if error not in (2, 121, 231) or time.monotonic() >= deadline:
+                raise RuntimeError('Visible host pipe is unavailable; endpoint may be stale')
+            time.sleep(.01)
+    return open(path, 'r+b', buffering=8192)
+
+
 class VisibleHost:
     def __init__(self, endpoint):
         self.endpoint = Path(endpoint)
         self._endpoint_cache_key = None
         self._endpoint_cache_data = None
+        self._lock = threading.Lock()
+        self._pipe_stream = None
+        self._pipe_key = None
+        self._worker_req = None
+        self._worker_res = None
+        self._worker = None
 
     def _read_endpoint(self):
         if not self.endpoint.is_file():
@@ -46,6 +70,84 @@ class VisibleHost:
             self._endpoint_cache_data = json.loads(self.endpoint.read_text(encoding='utf-8-sig'))
             self._endpoint_cache_key = key
         return self._endpoint_cache_data
+
+    def _close_cached_pipe(self):
+        stream = self._pipe_stream
+        self._pipe_stream = None
+        self._pipe_key = None
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def _ensure_worker(self):
+        if self._worker is not None and self._worker.is_alive():
+            return
+        req_q = queue.Queue()
+        res_q = queue.Queue()
+        self._worker_req = req_q
+        self._worker_res = res_q
+
+        def worker():
+            while True:
+                item = req_q.get()
+                if item is None:
+                    self._close_cached_pipe()
+                    return
+                path, key, payload_bytes, retry_after_send = item
+                try:
+                    res_q.put(('ok', self._roundtrip(path, key, payload_bytes, retry_after_send)))
+                except Exception as exc:
+                    res_q.put(('err', exc))
+
+        t = threading.Thread(target=worker, daemon=True, name='visible-host-pipe')
+        t.start()
+        self._worker = t
+
+    def _roundtrip(self, path, key, payload_bytes, retry_after_send):
+        reused = self._pipe_stream is not None and self._pipe_key == key
+        if not reused:
+            self._close_cached_pipe()
+            self._pipe_stream = _open_pipe_stream(path)
+            self._pipe_key = key
+        try:
+            self._pipe_stream.write(payload_bytes)
+            self._pipe_stream.flush()
+        except OSError:
+            self._close_cached_pipe()
+            if not reused:
+                raise
+            # 缓存长连接在发送前已被服务端关闭：安全重建一条新连接重发一次。
+            self._pipe_stream = _open_pipe_stream(path)
+            self._pipe_key = key
+            self._pipe_stream.write(payload_bytes)
+            self._pipe_stream.flush()
+        raw = self._pipe_stream.readline(8 * 1024 * 1024)
+        if not raw:
+            self._close_cached_pipe()
+            if reused and retry_after_send:
+                self._pipe_stream = _open_pipe_stream(path)
+                self._pipe_key = key
+                self._pipe_stream.write(payload_bytes)
+                self._pipe_stream.flush()
+                raw = self._pipe_stream.readline(8 * 1024 * 1024)
+            if not raw:
+                raise EOFError('Visible host pipe closed before sending a response')
+        return json.loads(raw)
+
+    def close(self):
+        with self._lock:
+            req_q = self._worker_req
+            worker = self._worker
+            self._worker = None
+            self._worker_req = None
+            self._worker_res = None
+            if req_q is not None:
+                req_q.put(None)
+            if worker is not None:
+                worker.join(timeout=1)
+            self._close_cached_pipe()
 
     def start(self, bin_dir, wait_seconds=0):
         endpoint = self._read_endpoint()
@@ -96,39 +198,38 @@ class VisibleHost:
         return None
 
     def request(self, op, **args):
-        endpoint = self._read_endpoint()
-        if endpoint is None:
-            raise RuntimeError('Visible FStudio host is not running; launch with the local add-in')
-        pipe_name = endpoint['pipe']
-        if pipe_name != 'fstudio-mcp-' + str(endpoint['pid']):
-            raise RuntimeError('Invalid host endpoint')
-        path = '\\\\.\\pipe\\' + pipe_name
-        deadline = time.monotonic() + 2
-        while not _KERNEL32.WaitNamedPipeW(path, max(1, int((deadline - time.monotonic()) * 1000))):
-            error = ctypes.get_last_error()
-            if error not in (2, 121, 231) or time.monotonic() >= deadline:
-                raise RuntimeError('Visible host pipe is unavailable; endpoint may be stale')
-            time.sleep(.01)
-        responses = queue.Queue()
-        def transfer():
+        with self._lock:
+            endpoint = self._read_endpoint()
+            if endpoint is None:
+                self._close_cached_pipe()
+                raise RuntimeError('Visible FStudio host is not running; launch with the local add-in')
+            pipe_name = endpoint['pipe']
+            if pipe_name != 'fstudio-mcp-' + str(endpoint['pid']):
+                raise RuntimeError('Invalid host endpoint')
+            path = '\\\\.\\pipe\\' + pipe_name
+            key = (endpoint['pid'], pipe_name)
+            payload_bytes = json.dumps(dict(args, op=op), ensure_ascii=False, allow_nan=False).encode('utf8') + b'\n'
+            retry_after_send = op in _RETRYABLE_READ_OPS
+            self._ensure_worker()
+            self._worker_req.put((path, key, payload_bytes, retry_after_send))
             try:
-                with open(path, 'r+b', buffering=8192) as stream:
-                    stream.write(json.dumps(dict(args, op=op), ensure_ascii=False, allow_nan=False).encode('utf8') + b'\n')
-                    stream.flush()
-                    raw = stream.readline(8 * 1024 * 1024)
-                    responses.put(json.loads(raw))
-            except Exception as e:
-                responses.put(e)
-        threading.Thread(target=transfer, daemon=True).start()
-        try:
-            result = responses.get(timeout=10)
-        except queue.Empty:
-            raise RuntimeError('Host response timed out; outcome is unknown. Inspect host state before retrying')
-        if isinstance(result, Exception):
-            raise result
-        if not result.get('ok'):
-            raise RuntimeError(result.get('error', 'Host call failed'))
-        return result['data']
+                status, value = self._worker_res.get(timeout=10)
+            except queue.Empty:
+                # 阻塞工作线程可能仍卡在原生调用中，丢弃它以便下次恢复独立线程。
+                self._worker = None
+                self._worker_req = None
+                self._worker_res = None
+                self._pipe_stream = None
+                self._pipe_key = None
+                raise RuntimeError('Host response timed out; outcome is unknown. Inspect host state before retrying')
+            if status == 'err':
+                if isinstance(value, RuntimeError):
+                    raise value
+                raise RuntimeError(str(value) or 'Visible host pipe request failed')
+            result = value
+            if not result.get('ok'):
+                raise RuntimeError(result.get('error', 'Host call failed'))
+            return result['data']
 
     def wait_job(self, job_id, wait_seconds=0):
         """查询同一 job_id；若指定 wait_seconds > 0，则在预算内自适应退避等待终态。"""

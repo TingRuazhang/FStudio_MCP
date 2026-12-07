@@ -71,6 +71,21 @@ class IsolatedBuildManager:
                 if time.monotonic()>=deadline: return dict(queued,status_read_error=str(error))
                 time.sleep(.05)
 
+    def wait_status(self, build_id, wait_seconds=0):
+        """读取隔离编译状态；若 wait_seconds > 0，则在预算内本地轮询直至终态且清理完成。"""
+        state = self.status(build_id)
+        if not wait_seconds or wait_seconds <= 0:
+            return state
+        deadline = time.monotonic() + min(float(wait_seconds), 30.0)
+        while True:
+            if state.get('status') in TERMINAL and state.get('cleanup_complete', False):
+                return state
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return state
+            time.sleep(min(0.25, remaining))
+            state = self.status(build_id)
+
     def cancel(self,build_id):
         state=self.status(build_id)
         if state['status'] in TERMINAL:return state

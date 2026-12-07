@@ -1,5 +1,42 @@
 # 更新日志
 
+## V1.0.0 rc — 并发管道提速、一站式批量能力与通俗化技能包
+
+版本号升级为 `1.0.0-rc`（Git tag：`v1.0.0-rc`），当前注册 **88 个唯一 MCP 工具**，重点优化 AI 调用轮次、冷启动资源占用、工具描述体积以及 `fstudio-skills` 的可读性与实用性。
+
+### 性能与交互效率优化
+
+- **并发命名管道与非阻塞等待**：`src/VisibleHost.cs` 改为 `NamedPipeServerStream.MaxAllowedServerInstances` 并发监听 + 线程池处理，消除单管道重建间隙；`PipeSecurity` 仅启动构造一次，日志写入加锁，任务缓存上限 500 条防止长期运行内存增长；管道工作线程默认等待窗口由 40 ms 提升至 1500 ms（任务完成立即 `Monitor.PulseAll` 唤醒），绝大多数批量画布操作在首次调用即直接返回终态。
+- **服务端等待参数 `wait_seconds`**：`fstudio_visible_start`、`fstudio_visible_job` 与 `fstudio_build_status` 新增可选 `wait_seconds`（0..30），由服务端本地轮询至就绪/终态，避免 AI 客户端多轮空转。
+- **按需懒加载离线桥接与缓存**：`NativeBridge` 仅在调用离线 DTO 工具时按需启动 `FStudioBridge.exe`，不再在 MCP 启动时常驻空跑进程；`visible_host.py` 缓存 Win32 `kernel32` 句柄与 `endpoint.json`（按 mtime/size 自动失效）。
+- **工具描述精简与自解释校验**：88 个工具描述统一压缩为高信号中文（描述字符减少 75.7%，`tools/list` 总体积净减 10,673 字符）；`validate()` 参数报错直接给出合法枚举值、数值区间与允许字段。
+
+### 新增工具与批量能力增强
+
+- **`fstudio_session_overview`**（只读）：单次汇总工作区工程列表（含 90 字符路径校验）、插件状态、宿主版本/特性、当前打开工程的型号/色深/本地设备 ID/已启用 Modbus RTU 串口、页面摘要和活动页控件数。
+- **`fstudio_drawing_tools`**（只读）：查询可用原生绘图工具短名、公开标量 `tool_properties`（含枚举值）及本版本编译支持状态；宿主未启动时自动返回已验证常用基线表。
+- **`fstudio_canvas_remove_many`**：在一个原生撤销事务中原子删除当前页 1..100 个已提交控件，支持 `page_uuid` 守卫与全量预检。
+- **`fstudio_canvas_create_many` & `fstudio_canvas_prepare` 增强**：支持短工具名自动补全（如 `StaticTextTool`、`NumericCharTool`、`SwitchTool`）；批量创建与预设支持一步内联配置 `modbus_rtu_addresses`、`numeric_zoom`、`numeric_limits`、`bit_switch`、`switch_action`。
+- **`fstudio_canvas_snapshot` 增强**：支持可选 `name_prefix`、`types` 筛选，以及 `members`（最多 10 个点路径）顺带回读属性值。
+
+### 问题修复
+
+- 修复 `page_configure_switch_action` 返回动作句柄未绑定页面/草稿作用域（导致无法继续用 `model_set_many` 修改）的问题，并补齐原生撤销事务。
+- 修复 `fstudio_sampling_list` 误标 `readOnlyHint=False` 且未列入宿主 `IsReadOnly` 的问题。
+- 修复 `fstudio_import_image(repair_origin=true)` 未等待图片写入任务完成就直接触发 `save_project` 的竞态缺陷。
+- 修正 `fstudio_capabilities` 中过时的离线模拟状态描述。
+
+### 通俗化 Fstudio_skills 与布局审计升级
+
+- 全面重写 `SKILL.md` 及全部 6 份参考文档，改用直白通俗、操作导向的表达，保留全部 FStudio `3.0.15685.0` 原生避坑细节。
+- 新增常用控件拿来即改配方 [recipes.md](skills/fstudio-skills/references/recipes.md)。
+- 升级 [check_layout.py](skills/fstudio-skills/scripts/check_layout.py)：新增 `--auto-audit` 零配置体检（含可选 `--check-overlaps`），计划模式新增 `check_bounds`、`center_x`/`center_y` 居中对齐、间距上限 `max`、`no_overlap`、`same_size`、分类统计 `issue_counts` 以及 MCP 包装结果自动解包。
+
+### 验证与下载包
+
+- 离线统一回归共 **40 项**全部通过、无跳过（含新增 `tests/test_optimizations.py`、55 项 C# 绘图契约、15 项编译所有权检查、26 项真实 C# 模型访问场景及独立 ZIP 解压验证），x86 `FStudioMcp.Visible.dll` 新筛选/投影/扩展预检及真实 stdio 端到端握手通过。
+- 完整技能包：[Fstudio_skills.zip](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.0.0-rc/Fstudio_skills.zip)（附 `SHA256SUMS.txt`）。
+
 ## v2026.10.14 — 原生地址、数值配置与离线预览
 
 修复字内位地址转换与有符号数值配置，补齐不依赖具体页面的离线预览和技能排障说明。当前注册85个唯一工具，完整参数以`tools/list`为准；新增能力不表示全部接口完成现场联机验收。

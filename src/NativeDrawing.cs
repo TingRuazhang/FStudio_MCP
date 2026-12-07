@@ -406,6 +406,68 @@ namespace FStudioMcp {
     "graphic_type",item.GetType().FullName,"comment",Member(item,"Comment"),"page_uuid",PageUuid(page).ToString(),
     "dirty",Member(view,"IsDirty"),"native_undo_transaction",true,"persistence","save_project_to_persist","runtime","not_executed");
   }
+
+  /// <summary>在一个原生撤销事务中原子删除当前页的 1..100 个已提交控件；先全量校验再删除。</summary>
+  static object RemoveCanvasGraphics(Dictionary<string,object>a,object view,object page){
+   RequireBatchPage(a,page);
+   var rawRefs=BatchArray(a,"refs",100,true);
+   if(rawRefs.Length==0)throw new ArgumentException("refs must contain 1..100 entries");
+   var collection=Member(page,"Graphicses");
+   var before=((IEnumerable)collection).Cast<object>().ToArray();
+   var seenRefs=new HashSet<string>(StringComparer.Ordinal);
+   var targets=new List<Tuple<object,int>>();
+   foreach(var entry in rawRefs){
+    var id=entry as string;
+    if(String.IsNullOrWhiteSpace(id))throw new ArgumentException("Each refs entry must be a non-empty model reference string");
+    if(!seenRefs.Add(id))throw new ArgumentException("Duplicate model reference in refs: "+id);
+    var item=Ref(Obj("ref",id));
+    int index=Array.FindIndex(before,x=>Object.ReferenceEquals(x,item));
+    if(index<0)throw new ArgumentException("Graphic handle is not an element of the active page canvas: "+id);
+    if(targets.Any(t=>Object.ReferenceEquals(t.Item1,item)))throw new ArgumentException("Duplicate resolved graphic in refs: "+id);
+    targets.Add(Tuple.Create(item,index));
+   }
+   var targetSet=new HashSet<object>(targets.Select(t=>t.Item1),new ModelReferenceComparer());
+   var expected=before.Where(x=>!targetSet.Contains(x)).ToArray();
+   var group=BeginModelChange(view,"MCP: remove "+targets.Count+" canvas graphics");
+   try{
+    foreach(var t in targets)CallNative(collection,"Remove",t.Item1);
+    var after=((IEnumerable)collection).Cast<object>().ToArray();
+    if(after.Length!=expected.Length||after.Where((x,i)=>!Object.ReferenceEquals(x,expected[i])).Any())
+     throw new InvalidOperationException("Native batch removal changed unexpected collection entries");
+    CallNative(group,"Commit");
+   }catch(Exception error){
+    try{CallNative(group,"Abort");}catch(Exception rollback){throw new AggregateException("Batch graphic removal and rollback failed",error,rollback);}
+    throw;
+   }
+   var removed=targets.Select(t=>Obj("index",t.Item2,"graphic_type",t.Item1.GetType().FullName,"comment",Convert.ToString(Member(t.Item1,"Comment")))).ToArray();
+   return Obj("removed_count",removed.Length,"removed",removed,"remaining_count",expected.Length,"page_uuid",PageUuid(page).ToString(),
+    "dirty",Member(view,"IsDirty"),"native_undo_transaction",true,"persistence","save_project_to_persist","runtime","not_executed");
+  }
+
+  /// <summary>列出当前进程已加载的原生绘图工具、公开标量工具属性与验证基线状态。</summary>
+  static object ListDrawingTools(Dictionary<string,object>a){
+   string query=a.ContainsKey("query")&&a["query"] is string?((string)a["query"]).Trim():"";
+   var rejected=new HashSet<string>(new[]{"CameraTool","DataTransmissionTool","PipeTool","SliderTool","StopWatchTool","StreamingMediaTool","TimePieceTool","TimerTool"},StringComparer.Ordinal);
+   var list=new List<Dictionary<string,object>>();
+   foreach(var assembly in AppDomain.CurrentDomain.GetAssemblies().Where(x=>x.GetName().Name.StartsWith("Flexem.")||x.GetName().Name.StartsWith("FStudio."))){
+    Type[] types;try{types=assembly.GetTypes();}catch(ReflectionTypeLoadException e){types=e.Types.Where(x=>x!=null).ToArray();}
+    foreach(var t in types){
+     if(t.Namespace!="Flexem.Studio.GraphicsDesigner.Tools"||!t.IsPublic||t.IsAbstract||t.ContainsGenericParameters||!t.Name.EndsWith("Tool")||t.GetConstructor(Type.EmptyTypes)==null)continue;
+     if(query.Length>0&&t.Name.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0&&t.FullName.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
+     string status=t.Name=="WindowSelectorTool"?"guarded_unsupported":t.Name=="WebCameraTool"?"not_passed":rejected.Contains(t.Name)?"compiler_rejected":"supported";
+     var props=t.GetProperties(BindingFlags.Public|BindingFlags.Instance)
+      .Where(p=>p.GetSetMethod()!=null&&p.GetIndexParameters().Length==0&&Scalar(p.PropertyType))
+      .OrderBy(p=>p.Name,StringComparer.Ordinal)
+      .Select(p=>{
+       var ut=Nullable.GetUnderlyingType(p.PropertyType)??p.PropertyType;
+       return Obj("name",p.Name,"type",ut.Name,"enum_values",ut.IsEnum?Enum.GetNames(ut):null);
+      }).ToArray();
+     list.Add(Obj("name",t.Name,"full_name",t.FullName,"status",status,"tool_properties",props));
+    }
+   }
+   list.Sort((x,y)=>StringComparer.Ordinal.Compare(S(x,"name"),S(y,"name")));
+   return Obj("tools",list.ToArray(),"count",list.Count,"source","live_host");
+  }
   /// <summary>在当前原生页面管理绘图草稿和画布修改；插入使用设计器事务，失败时回滚。</summary>
   /// <param name="a">已校验的操作名称、模型句柄、工具参数或插入边界。</param>
   /// <returns>草稿句柄或实际操作结果；修改后的画布需另行保存项目。</returns>
@@ -423,6 +485,7 @@ namespace FStudioMcp {
    if(op=="drawing_configure_numeric_limits")return ConfigureNumericLimits(a,view);
    if(op=="drawing_configure_trend")return ConfigureTrendSampling(a,view);
    if(op=="drawing_remove_graphic")return RemoveCanvasGraphic(a,view,page);
+   if(op=="drawing_remove_many")return RemoveCanvasGraphics(a,view,page);
    if(op=="drawing_prepare"){
     var createdDraft=CreateDrawingDraft(a,page,context);
     var id=Guid.NewGuid().ToString("N");drawingDrafts[id]=createdDraft;

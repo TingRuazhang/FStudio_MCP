@@ -1,4 +1,4 @@
-"""只读检查完整画布快照与声明的布局约束；不连接宿主、不改工程、不自动修复。"""
+"""只读检查完整画布快照的几何布局（支持零配置 --auto-audit 和 --plan 精细规则）；不连宿主、不改工程。"""
 from __future__ import annotations
 
 import argparse
@@ -24,10 +24,23 @@ def bounds(value):
             for key in ('x', 'y', 'width', 'height')}
 
 
+def unwrap_snapshot(raw):
+    """兼容直接保存的 MCP 工具结果包装（{status: completed, result: {...}} 或 structuredContent）。"""
+    if isinstance(raw, dict):
+        if 'structuredContent' in raw and isinstance(raw['structuredContent'], dict):
+            raw = raw['structuredContent']
+        if 'result' in raw and isinstance(raw['result'], dict) and 'page' in raw['result'] and 'items' in raw['result']:
+            if raw.get('status') not in (None, 'completed'):
+                raise ValueError(f'Snapshot job is not completed: {raw.get("status")}')
+            raw = raw['result']
+    return raw
+
+
 def merge_snapshots(snapshots):
     """合并同页连续的完整分页；缺页、筛选结果、重复身份和混页均作为输入错误拒绝。"""
     if not snapshots:
         raise ValueError('At least one snapshot is required')
+    snapshots = [unwrap_snapshot(s) for s in snapshots]
     page = snapshots[0]['page']
     total = snapshots[0]['total_count']
     if isinstance(total, bool) or not isinstance(total, int) or total < 0:
@@ -62,12 +75,80 @@ def merge_snapshots(snapshots):
     return page, items
 
 
+def _check_out_of_bounds(page, items, tolerance, issues):
+    pw, ph = page['width'], page['height']
+    for item in items:
+        b = item['bounds']
+        overflows = []
+        if b['x'] < -tolerance:
+            overflows.append(f"left({b['x']} < 0)")
+        if b['y'] < -tolerance:
+            overflows.append(f"top({b['y']} < 0)")
+        if b['x'] + b['width'] > pw + tolerance:
+            overflows.append(f"right({b['x'] + b['width']} > {pw})")
+        if b['y'] + b['height'] > ph + tolerance:
+            overflows.append(f"bottom({b['y'] + b['height']} > {ph})")
+        if overflows:
+            issues.append({'code': 'out_of_bounds', 'name': item['name'], 'bounds': b,
+                           'page_size': {'width': pw, 'height': ph}, 'overflows': overflows})
+
+
+def _rects_overlap(a, b, min_gap, tolerance):
+    """当两个矩形水平与垂直方向都小于 min_gap - tolerance 时判定重叠/间距不足。"""
+    gap_x = max(b['x'] - (a['x'] + a['width']), a['x'] - (b['x'] + b['width']))
+    gap_y = max(b['y'] - (a['y'] + a['height']), a['y'] - (b['y'] + b['height']))
+    return gap_x + tolerance < min_gap and gap_y + tolerance < min_gap, gap_x, gap_y
+
+
+def _edge_value(item_bounds, edge):
+    if edge == 'left':
+        return item_bounds['x']
+    if edge == 'right':
+        return item_bounds['x'] + item_bounds['width']
+    if edge == 'top':
+        return item_bounds['y']
+    if edge == 'bottom':
+        return item_bounds['y'] + item_bounds['height']
+    if edge == 'center_x':
+        return item_bounds['x'] + item_bounds['width'] / 2.0
+    if edge == 'center_y':
+        return item_bounds['y'] + item_bounds['height'] / 2.0
+    raise ValueError('Unsupported alignment edge: ' + str(edge))
+
+
+def auto_audit(snapshots, tolerance=1, check_overlaps=False):
+    """零配置体检：自动检查越界、未命名、重名，以及可选的成对重叠。"""
+    tolerance = number(tolerance, 0)
+    page, items = merge_snapshots(snapshots)
+    issues = []
+    named = defaultdict(list)
+    for item in items:
+        named[item['name']].append(item)
+    for name, matches in named.items():
+        if not name or len(matches) > 1:
+            issues.append({'code': 'unnamed' if not name else 'duplicate_name', 'name': name, 'count': len(matches)})
+    _check_out_of_bounds(page, items, tolerance, issues)
+    if check_overlaps:
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                overlaps, gx, gy = _rects_overlap(items[i]['bounds'], items[j]['bounds'], 0, tolerance)
+                if overlaps:
+                    issues.append({'code': 'overlap', 'name': [items[i]['name'], items[j]['name']],
+                                   'gap_x': round(gx, 2), 'gap_y': round(gy, 2)})
+    counts = dict(Counter(i['code'] for i in issues))
+    return {'ok': not issues, 'page_uuid': page['uuid'], 'page_name': page.get('name'),
+            'page_size': {'width': page['width'], 'height': page['height']},
+            'checked_widgets': len(items), 'issue_counts': counts, 'issues': issues,
+            'scope': 'auto_audit_top_level_geometry', 'visual_and_runtime_verified': False}
+
+
 def check(snapshots, plan):
-    """比较稳定名称、类型、尺寸、公共层禁入名单及显式对齐/间距；返回可定位的问题列表。"""
-    allowed = {'page_uuid', 'tolerance', 'expected', 'forbidden_names', 'align', 'gaps'}
+    """比较稳定名称、类型、尺寸、越界、公共层禁入名单、对齐、间距、不重叠与等尺寸；返回结构化问题列表。"""
+    allowed = {'page_uuid', 'tolerance', 'check_bounds', 'expected', 'forbidden_names',
+               'align', 'gaps', 'no_overlap', 'same_size'}
     if set(plan) - allowed:
         raise ValueError('Unknown plan fields: ' + ', '.join(sorted(set(plan) - allowed)))
-    for field in ('expected', 'forbidden_names', 'align', 'gaps'):
+    for field in ('expected', 'forbidden_names', 'align', 'gaps', 'no_overlap', 'same_size'):
         if not isinstance(plan.get(field, []), list):
             raise ValueError(field + ' must be a list')
     if any(not isinstance(name, str) or not name for name in plan.get('forbidden_names', [])):
@@ -98,6 +179,10 @@ def check(snapshots, plan):
     for name, matches in named.items():
         if not name or len(matches) > 1:
             issue('unnamed' if not name else 'duplicate_name', name, count=len(matches))
+    if plan.get('check_bounds', False):
+        if type(plan['check_bounds']) is not bool:
+            raise ValueError('check_bounds must be boolean')
+        _check_out_of_bounds(page, items, tolerance, issues)
     for name in plan.get('forbidden_names', []):
         if name in named:
             issue('forbidden_owner', name, count=len(named[name]))
@@ -114,23 +199,24 @@ def check(snapshots, plan):
                 actual = item['bounds'][key]
                 if abs(actual - value) > tolerance:
                     issue('bounds', item['name'], member=key, expected=value, actual=actual)
+    supported_edges = {'left', 'right', 'top', 'bottom', 'center_x', 'center_y'}
     for rule in plan.get('align', []):
         if set(rule) != {'edge', 'names'} or len(rule['names']) < 2 or len(set(rule['names'])) != len(rule['names']):
             raise ValueError('Alignment requires an edge and at least two distinct names')
-        axes = {'left': ('x', None), 'right': ('x', 'width'), 'top': ('y', None), 'bottom': ('y', 'height')}
-        if rule['edge'] not in axes:
+        if rule['edge'] not in supported_edges:
             raise ValueError('Unsupported alignment edge')
         selected = [unique(name) for name in rule['names']]
         if any(item is None for item in selected):
             continue
-        axis, size = axes[rule['edge']]
-        values = [item['bounds'][axis] + (item['bounds'][size] if size else 0) for item in selected]
+        values = [_edge_value(item['bounds'], rule['edge']) for item in selected]
         if max(values) - min(values) > tolerance:
             issue('alignment', rule['names'], edge=rule['edge'], values=values)
     for rule in plan.get('gaps', []):
-        if set(rule) != {'axis', 'before', 'after', 'min'} or rule['axis'] not in ('x', 'y') or rule['before'] == rule['after']:
-            raise ValueError('Gap requires axis x/y, distinct before/after names and min')
+        keys = set(rule)
+        if not {'axis', 'before', 'after', 'min'} <= keys or keys - {'axis', 'before', 'after', 'min', 'max'} or rule['axis'] not in ('x', 'y') or rule['before'] == rule['after']:
+            raise ValueError('Gap requires axis x/y, distinct before/after names, min, and optional max')
         minimum = number(rule['min'], 0)
+        maximum = number(rule['max'], minimum) if 'max' in rule else None
         before, after = unique(rule['before']), unique(rule['after'])
         if before is None or after is None:
             continue
@@ -138,20 +224,64 @@ def check(snapshots, plan):
         actual = after['bounds'][axis] - before['bounds'][axis] - before['bounds'][size]
         if actual + tolerance < minimum:
             issue('gap', [rule['before'], rule['after']], axis=axis, minimum=minimum, actual=actual)
+        elif maximum is not None and actual - tolerance > maximum:
+            issue('gap_max', [rule['before'], rule['after']], axis=axis, maximum=maximum, actual=actual)
+    for entry in plan.get('no_overlap', []):
+        if isinstance(entry, list):
+            group_names, min_gap = entry, 0
+        elif isinstance(entry, dict) and set(entry) <= {'names', 'min_gap'} and 'names' in entry:
+            group_names = entry['names']
+            min_gap = number(entry.get('min_gap', 0), 0)
+        else:
+            raise ValueError('no_overlap entries must be a list of names or {names, min_gap?}')
+        if not isinstance(group_names, list) or len(group_names) < 2 or len(set(group_names)) != len(group_names):
+            raise ValueError('no_overlap requires at least two distinct widget names')
+        selected = [unique(name) for name in group_names]
+        if any(item is None for item in selected):
+            continue
+        for i in range(len(selected)):
+            for j in range(i + 1, len(selected)):
+                overlaps, gx, gy = _rects_overlap(selected[i]['bounds'], selected[j]['bounds'], min_gap, tolerance)
+                if overlaps:
+                    issue('overlap', [selected[i]['name'], selected[j]['name']],
+                          min_gap=min_gap, gap_x=round(gx, 2), gap_y=round(gy, 2))
+    for rule in plan.get('same_size', []):
+        if not isinstance(rule, dict) or set(rule) != {'dimension', 'names'} or rule['dimension'] not in ('width', 'height', 'both'):
+            raise ValueError('same_size requires dimension (width/height/both) and at least two distinct names')
+        if not isinstance(rule['names'], list) or len(rule['names']) < 2 or len(set(rule['names'])) != len(rule['names']):
+            raise ValueError('same_size requires at least two distinct widget names')
+        selected = [unique(name) for name in rule['names']]
+        if any(item is None for item in selected):
+            continue
+        dims = ('width', 'height') if rule['dimension'] == 'both' else (rule['dimension'],)
+        for dim in dims:
+            values = [item['bounds'][dim] for item in selected]
+            if max(values) - min(values) > tolerance:
+                issue('same_size', rule['names'], dimension=dim, values=values)
+    counts = dict(Counter(i['code'] for i in issues))
     return {'ok': not issues, 'page_uuid': page['uuid'], 'checked_widgets': len(items),
-            'issues': issues, 'scope': 'declared_top_level_geometry_only',
+            'issue_counts': counts, 'issues': issues, 'scope': 'declared_top_level_geometry_only',
             'visual_and_runtime_verified': False}
 
 
 def main():
-    """读取 JSON 并输出结果；退出码 0 为无声明差异、1 为发现问题、2 为输入无效。"""
+    """读取 JSON 并输出结果；退出码 0 为通过、1 为发现问题、2 为输入无效。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshot', type=Path, action='append', required=True)
-    parser.add_argument('--plan', type=Path, required=True)
+    parser.add_argument('--plan', type=Path, help='显式布局规则 JSON（与 --auto-audit 二选一）')
+    parser.add_argument('--auto-audit', action='store_true', help='零配置体检：自动检查越界、未命名与重名')
+    parser.add_argument('--check-overlaps', action='store_true', help='配合 --auto-audit 额外输出所有重叠控件对')
+    parser.add_argument('--tolerance', type=float, default=1.0, help='--auto-audit 容差像素（默认 1）')
     args = parser.parse_args()
+    if bool(args.plan) == bool(args.auto_audit):
+        print(json.dumps({'ok': False, 'input_error': '请指定 --plan 或 --auto-audit 其中之一'}, ensure_ascii=False))
+        return 2
     try:
         snapshots = [json.loads(path.read_text(encoding='utf-8-sig')) for path in args.snapshot]
-        result = check(snapshots, json.loads(args.plan.read_text(encoding='utf-8-sig')))
+        if args.auto_audit:
+            result = auto_audit(snapshots, tolerance=args.tolerance, check_overlaps=args.check_overlaps)
+        else:
+            result = check(snapshots, json.loads(args.plan.read_text(encoding='utf-8-sig')))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({'ok': False, 'input_error': str(error)}, ensure_ascii=False))
         return 2

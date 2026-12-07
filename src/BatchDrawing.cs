@@ -82,18 +82,45 @@ namespace FStudioMcp {
     names=BatchArray(a,"names",100,true).Select(x=>{var name=x as string;if(String.IsNullOrEmpty(name)||name.Length>512)throw new ArgumentException("names entries must be nonempty strings of at most 512 characters");return name;}).ToArray();
     if(names.Length==0||names.Distinct(StringComparer.Ordinal).Count()!=names.Length)throw new ArgumentException("names must contain 1..100 distinct names");
    }
-   var all=((IEnumerable)Member(page,"Graphicses")).Cast<object>().Select((m,i)=>new {Model=m,Index=i,Name=Convert.ToString(Member(m,"Comment"))}).ToArray();
+   string namePrefix=null;
+   if(a.ContainsKey("name_prefix")){
+    namePrefix=a["name_prefix"] as string;
+    if(String.IsNullOrEmpty(namePrefix)||namePrefix.Length>512)throw new ArgumentException("name_prefix must be a nonempty string of at most 512 characters");
+   }
+   HashSet<string> typeFilter=null;
+   if(a.ContainsKey("types")){
+    var rawTypes=BatchArray(a,"types",20,true).Select(x=>{var s=x as string;if(String.IsNullOrWhiteSpace(s)||s.Length>256)throw new ArgumentException("types entries must be nonempty strings");return s;}).ToArray();
+    if(rawTypes.Length==0||rawTypes.Distinct(StringComparer.Ordinal).Count()!=rawTypes.Length)throw new ArgumentException("types must contain 1..20 distinct type names");
+    typeFilter=new HashSet<string>(rawTypes,StringComparer.Ordinal);
+   }
+   string[] members=null;
+   if(a.ContainsKey("members")){
+    members=BatchArray(a,"members",10,true).Select(x=>{var s=x as string;if(String.IsNullOrWhiteSpace(s))throw new ArgumentException("members entries must be valid property paths");ModelMemberSegments(s);return s;}).ToArray();
+    if(members.Length==0||members.Distinct(StringComparer.Ordinal).Count()!=members.Length)throw new ArgumentException("members must contain 1..10 distinct property paths");
+   }
+   var all=((IEnumerable)Member(page,"Graphicses")).Cast<object>().Select((m,i)=>new {Model=m,Index=i,Name=Convert.ToString(Member(m,"Comment")),Type=m.GetType()}).ToArray();
    var wanted=names==null?null:new HashSet<string>(names,StringComparer.Ordinal);
-   var matched=all.Where(x=>wanted==null||wanted.Contains(x.Name)).ToArray();
+   var matched=all.Where(x=>(wanted==null||wanted.Contains(x.Name))&&(namePrefix==null||x.Name.StartsWith(namePrefix,StringComparison.Ordinal))&&(typeFilter==null||typeFilter.Contains(x.Type.FullName)||typeFilter.Contains(x.Type.Name))).ToArray();
    var counts=matched.GroupBy(x=>x.Name,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.Count(),StringComparer.Ordinal);
    // 保持已发布接口的 {name,count} 结构；重复总数按全集合计算，列表最多返回 100 项。
    var duplicates=counts.Where(x=>x.Value>1).ToArray();
-   var objects=matched.Skip(offset).Take(limit).Select(x=>Obj("model",DescribeOwned(x.Model,view),"name",x.Name,"uuid",Convert.ToString(Member(x.Model,"UniqueId")),"type",x.Model.GetType().FullName,"bounds",BoundsResult(DrawingBounds(x.Model)),"index",x.Index)).ToArray();
+   var objects=matched.Skip(offset).Take(limit).Select(x=>{
+    var row=Obj("model",DescribeOwned(x.Model,view),"name",x.Name,"uuid",Convert.ToString(Member(x.Model,"UniqueId")),"type",x.Type.FullName,"bounds",BoundsResult(DrawingBounds(x.Model)),"index",x.Index);
+    if(members!=null){
+     var projected=new Dictionary<string,object>();
+     foreach(var path in members){
+      try{projected[path]=DescribeOwned(ResolveMemberPath(x.Model,path),view);}
+      catch(Exception ex){projected[path]=Obj("$error",ex.Message);}
+     }
+     row["properties"]=projected;
+    }
+    return row;
+   }).ToArray();
    int consumed=offset+objects.Length;
    return Obj("page_uuid",PageUuid(page).ToString(),"page",Obj("uuid",PageUuid(page).ToString(),"id",Member(page,"Id"),"name",Member(page,"Name"),"type",Convert.ToString(Member(page,"Type")),"width",Member(page,"Width"),"height",Member(page,"Height")),
     "items",objects,"total_count",all.Length,"scope","active_page_top_level_only","matched_count",matched.Length,"offset",offset,"limit",limit,"next_offset",consumed<matched.Length?(object)consumed:null,"complete",consumed>=matched.Length,
     "missing_names",names==null?new string[0]:names.Where(n=>!counts.ContainsKey(n)).ToArray(),"duplicate_names",duplicates.Take(100).Select(x=>Obj("name",x.Key,"count",x.Value)).ToArray(),"duplicate_name_count",duplicates.Length,
-    "filtered",names!=null,"includes_inherited",false,"expands_groups",false,"common_composition_included",false,"nested_children_included",false,"dirty",Member(view,"IsDirty"),"elapsed_ms",watch.Elapsed.TotalMilliseconds);
+    "filtered",names!=null||namePrefix!=null||typeFilter!=null,"includes_inherited",false,"expands_groups",false,"common_composition_included",false,"nested_children_included",false,"dirty",Member(view,"IsDirty"),"elapsed_ms",watch.Elapsed.TotalMilliseconds);
   }
 
   /// <summary>整批先检查输入结构、工具类型、名称、数量和标量值；此阶段不创建模型、不登记组件。</summary>
@@ -104,7 +131,7 @@ namespace FStudioMcp {
    var result=new List<BatchWidget>();int propertyCount=0;
    foreach(var raw in inputs){
     var spec=BatchObject(raw,"widget");
-    var allowed=new[]{"name","tool","tool_properties","x","y","width","height","properties","local_addresses","text","text_style"};
+    var allowed=new[]{"name","tool","tool_properties","x","y","width","height","properties","local_addresses","modbus_rtu_addresses","numeric_zoom","numeric_limits","bit_switch","switch_action","text","text_style"};
     if(spec.Keys.Any(k=>!allowed.Contains(k)))throw new ArgumentException("Unknown widget field: "+spec.Keys.First(k=>!allowed.Contains(k)));
     string name=BatchString(spec,"name",200);
     if(!names.Add(name))throw new ArgumentException("Duplicate or existing widget name: "+name+"; creation is not upsert");
@@ -137,6 +164,48 @@ namespace FStudioMcp {
      if(address.Count!=2||!address.ContainsKey("address"))throw new ArgumentException("Each local address requires only member and address");
      if(!paths.Add(path))throw new ArgumentException("Duplicate address path: "+path);
      BatchNumber(address["address"],"address",0,UInt32.MaxValue,true);
+    }
+    foreach(var entry in BatchArray(spec,"modbus_rtu_addresses",8,false)){
+     var address=BatchObject(entry,"modbus_rtu_addresses");string path=BatchString(address,"member",512);RequireBatchPath(path);
+     var rtuAllowed=new[]{"member","device_id","station","address","bit"};
+     if(address.Keys.Any(k=>!rtuAllowed.Contains(k))||!address.ContainsKey("device_id")||!address.ContainsKey("station")||!address.ContainsKey("address"))throw new ArgumentException("Each modbus_rtu_addresses entry requires member, device_id, station and address");
+     if(!paths.Add(path))throw new ArgumentException("Duplicate or conflicting address path: "+path);
+     Guid devId;if(!(address["device_id"] is string)||!Guid.TryParse((string)address["device_id"],out devId)||devId==Guid.Empty)throw new ArgumentException("modbus_rtu_addresses.device_id must be a non-empty UUID");
+     BatchNumber(address["station"],"station",1,247,true);
+     BatchNumber(address["address"],"address",1,65536,true);
+     if(address.ContainsKey("bit"))BatchNumber(address["bit"],"bit",0,15,true);
+    }
+    if(spec.ContainsKey("numeric_zoom")){
+     if(type.Name!="NumericCharTool")throw new ArgumentException("numeric_zoom requires NumericCharTool");
+     var zoom=BatchObject(spec["numeric_zoom"],"numeric_zoom");
+     if(zoom.Count!=3||!zoom.ContainsKey("gain")||!zoom.ContainsKey("offset")||!zoom.ContainsKey("decimal_scaling"))throw new ArgumentException("numeric_zoom requires gain, offset and decimal_scaling");
+     BatchNumber(zoom["gain"],"gain",-1e18,1e18,false);BatchNumber(zoom["offset"],"offset",-1e18,1e18,false);
+     if(!(zoom["decimal_scaling"] is bool))throw new ArgumentException("numeric_zoom.decimal_scaling must be boolean");
+    }
+    if(spec.ContainsKey("numeric_limits")){
+     if(type.Name!="NumericCharTool")throw new ArgumentException("numeric_limits requires NumericCharTool");
+     var lim=BatchObject(spec["numeric_limits"],"numeric_limits");
+     if(lim.Count!=3||!lim.ContainsKey("min")||!lim.ContainsKey("max")||!lim.ContainsKey("use_limit"))throw new ArgumentException("numeric_limits requires min, max and use_limit");
+     double lo=BatchNumber(lim["min"],"min",-32768,65535,false),hi=BatchNumber(lim["max"],"max",-32768,65535,false);
+     if(lo>hi)throw new ArgumentException("numeric_limits.min must not exceed max");
+     if(!(lim["use_limit"] is bool)||!(bool)lim["use_limit"])throw new ArgumentException("numeric_limits.use_limit must be true");
+    }
+    if(spec.ContainsKey("bit_switch")&&spec.ContainsKey("switch_action"))throw new ArgumentException("Specify either bit_switch or switch_action, not both");
+    if(spec.ContainsKey("bit_switch")){
+     if(type.Name!="SwitchTool")throw new ArgumentException("bit_switch requires SwitchTool");
+     var sw=BatchObject(spec["bit_switch"],"bit_switch");
+     if(sw.Count!=2||!sw.ContainsKey("action")||!sw.ContainsKey("address"))throw new ArgumentException("bit_switch requires action and address");
+     string act=BatchString(sw,"action",32);if(!new[]{"On","Off","Switch"}.Contains(act))throw new ArgumentException("bit_switch.action must be On, Off or Switch");
+     BatchNumber(sw["address"],"address",0,UInt32.MaxValue,true);
+    }
+    if(spec.ContainsKey("switch_action")){
+     if(type.Name!="SwitchTool")throw new ArgumentException("switch_action requires SwitchTool");
+     var sw=BatchObject(spec["switch_action"],"switch_action");
+     var swAllowed=new[]{"action_type","source_address","target_address"};
+     if(sw.Keys.Any(k=>!swAllowed.Contains(k))||!sw.ContainsKey("action_type"))throw new ArgumentException("switch_action requires action_type");
+     string act=BatchString(sw,"action_type",32);if(!new[]{"WindowOper","Word","DataTransfer","RecipeTransfer","Print"}.Contains(act))throw new ArgumentException("Unsupported switch_action.action_type: "+act);
+     if(sw.ContainsKey("source_address"))BatchNumber(sw["source_address"],"source_address",0,UInt32.MaxValue,true);
+     if(sw.ContainsKey("target_address"))BatchNumber(sw["target_address"],"target_address",0,UInt32.MaxValue,true);
     }
     // 原生标签编译规则不允许全部语言内容为空；声明式批量创建在任何模型修改前拒绝。
     if(type.Name=="StaticTextTool"&&(!spec.ContainsKey("text")||!(spec["text"] is string)||String.IsNullOrWhiteSpace((string)spec["text"])))throw new ArgumentException("StaticTextTool requires nonempty text; use canvas_prepare for staged configuration");
@@ -245,6 +314,33 @@ namespace FStudioMcp {
     var handle=(Dictionary<string,object>)DescribeOwned(target,draft);
     if(handle==null||!handle.ContainsKey("$ref"))throw new ArgumentException("Address path did not resolve to a native address: "+S(address,"member"));
     ConfigureLocalAddress(Obj("ref",S(handle,"$ref"),"address",address["address"]),view);
+   }
+   foreach(var entry in BatchArray(widget.Input,"modbus_rtu_addresses",8,false)){
+    var address=(Dictionary<string,object>)entry;var target=ResolveMemberPath(draft.Model,S(address,"member"));
+    var handle=(Dictionary<string,object>)DescribeOwned(target,draft);
+    if(handle==null||!handle.ContainsKey("$ref"))throw new ArgumentException("Address path did not resolve to a native address: "+S(address,"member"));
+    var rtuReq=Obj("ref",S(handle,"$ref"),"device_id",address["device_id"],"station",address["station"],"address",address["address"]);
+    if(address.ContainsKey("bit"))rtuReq["bit"]=address["bit"];
+    ConfigureModbusRtuAddress(rtuReq,view);
+   }
+   if(widget.Input.ContainsKey("numeric_zoom")){
+    var zoom=(Dictionary<string,object>)widget.Input["numeric_zoom"];
+    var modelHandle=(Dictionary<string,object>)DescribeOwned(draft.Model,draft);
+    ConfigureNumericZoom(Obj("ref",S(modelHandle,"$ref"),"gain",zoom["gain"],"offset",zoom["offset"],"is_decimal_scaling",zoom["decimal_scaling"]),view);
+   }
+   if(widget.Input.ContainsKey("numeric_limits")){
+    var lim=(Dictionary<string,object>)widget.Input["numeric_limits"];
+    var modelHandle=(Dictionary<string,object>)DescribeOwned(draft.Model,draft);
+    ConfigureNumericLimits(Obj("ref",S(modelHandle,"$ref"),"min",lim["min"],"max",lim["max"],"use_limit",lim["use_limit"]),view);
+   }
+   if(widget.Input.ContainsKey("bit_switch")){
+    var sw=(Dictionary<string,object>)widget.Input["bit_switch"];
+    var modelHandle=(Dictionary<string,object>)DescribeOwned(draft.Model,draft);
+    ConfigureBitSwitch(Obj("ref",S(modelHandle,"$ref"),"action",sw["action"],"address",sw["address"]),view);
+   }
+   if(widget.Input.ContainsKey("switch_action")){
+    var sw=(Dictionary<string,object>)widget.Input["switch_action"];
+    ConfigureSwitchActionOnModel(sw,draft.Model,draft);
    }
    ConfigureBatchText(widget);
    FinishBatchToolSettings(widget);

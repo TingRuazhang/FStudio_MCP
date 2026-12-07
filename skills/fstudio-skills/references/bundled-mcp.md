@@ -1,37 +1,68 @@
-# 核实MCP包并接入
+# MCP 安装、配置与升级说明
 
-技能指导文件和MCP执行包可以分别安装。当前目录是否自带MCP，必须检查实际文件；不能把Release说明、技能已加载或 `setup_mcp.ps1` 的存在当成完整源码已安装。
+技能文档和 MCP 服务可以分开装，也可以用 Release 一体包一起装。**千万别以为技能装好了、MCP 就自动连上了**——装完一定要按下面核实实际文件和客户端配置。
 
-## 先定位实际安装
+---
 
-- 已有可用连接：读取客户端当前连接的启动命令、参数和工作区。其 `server.py` 所在目录才是当前执行包；独立MCP包不一定在技能目录下。优先复用该连接，避免为加载技能新增重复服务。
-- 预期是一体包：检查 `<技能目录>/mcp/server.py`、构建脚本和宿主源码是否存在。当前 `scripts/setup_mcp.ps1` 固定寻找这个 `mcp/` 目录；缺少时该脚本不能完成构建，应明确说明安装只有指导文件或包不完整。
-- 只有指导文件且没有连接：取得用户指定或可信上游的实际MCP包，核对其版本、入口和许可证，再按包内文档接入。不要自行声称已安装，也不要把另一个任务的临时恢复目录当成通用默认包。
+## 一、先确认你电脑上是什么安装方式
 
-上游仓库中的 `skills/fstudio-skills` 可以仅作为指导文件维护源；某些Release一体包由打包脚本把MCP源码放入技能的 `mcp/`。这是可能的布局，不是每个安装的保证。独立包可位于其他目录，应从实际客户端配置定位，不能硬编码个人路径。
+1. **独立仓库安装（推荐开发/直接克隆使用）**：
+   - 仓库克隆在较短路径下，例如 `C:\MCP\FStudio_MCP_gh`（注意：FStudio 原生限制工程目录最长 **90 个字符**，路径越短越省心）。
+   - 用 64 位 PowerShell 7 构建桥接程序与宿主插件：
+     ```powershell
+     & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo -NoProfile -File '.\build.ps1'
+     & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo -NoProfile -File '.\install-visible-host.ps1'
+     ```
+   - 如果 FStudio 没装在默认目录 `C:\Program Files (x86)\Flexem\FStudio 3.x`，给上面两个脚本加上 `-FStudioBin` / `-FStudioRoot` 参数。
+   - 插件生成在仓库自己的 `artifacts\visible-addin\` 里，**不会污染厂商安装目录**。
 
-## 按实际包配置
+2. **Release 一体包安装（`Fstudio_skills.zip`）**：
+   - 先检查 `<技能目录>\mcp\server.py` 是否存在（如果只有 `SKILL.md` 和 `references/`，说明只是纯文档技能，需配合独立 MCP 使用）。
+   - 具备 `mcp/` 目录时，运行内置脚本一键构建并生成本地配置片段 `mcp\mcp.local.json`：
+     ```powershell
+     & 'C:\Program Files\PowerShell\7\pwsh.exe' -NoLogo -NoProfile -File '<技能目录>\scripts\setup_mcp.ps1' -PythonExecutable '<Python3.11+完整路径>' -Workspace '<工程工作区>' -FStudioRoot 'C:\Program Files (x86)\Flexem\FStudio 3.x'
+     ```
 
-1. 保留现有工程、工作区和客户端配置。核对该版本所需的Windows、PowerShell架构、Python版本、.NET编译器及合法安装的FStudio；以实际包的依赖说明为准。
-2. 源码与运行宿主需匹配。若包提供构建和宿主安装脚本，先读取其真实参数；不得为旧脚本编造新的包路径参数。只含Python服务也不代表宿主插件已加载。
-3. 一体包具备上述文件时，按实际解释器和目录使用现有脚本：
+---
 
-   ```powershell
-   & '<PowerShell7解释器>' -NoLogo -NoProfile -File '<技能目录>\scripts\setup_mcp.ps1' -PythonExecutable '<Python解释器>' -Workspace '<工程工作区>' -FStudioRoot '<FStudio安装目录>'
-   ```
+## 二、把 MCP 接到你的 AI 客户端
 
-   独立包则遵循其自身配置方式。若其schema确认使用stdio与相应参数，配置应指向实际包入口，例如：
+### Antigravity（全局配置）
+- **MCP 配置文件**：`~/.gemini/config/mcp_config.json`（保留里面已有的其他 MCP，新增 `fstudio` 一项）：
+  ```json
+  {
+    "mcpServers": {
+      "fstudio": {
+        "command": "C:\\Users\\<用户名>\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
+        "args": [
+          "C:\\MCP\\FStudio_MCP_gh\\server.py",
+          "--workspace",
+          "C:\\MCP\\FStudio_MCP_gh\\projects",
+          "--fstudio-bin",
+          "C:\\Program Files (x86)\\Flexem\\FStudio 3.x\\Bin"
+        ]
+      }
+    }
+  }
+  ```
+- **技能目录**：`~/.gemini/config/skills/fstudio-skills/`
+- **重要**：客户端里的 `--workspace` 必须和 `artifacts\visible-addin\host-settings.json` 里的 `workspace` **完全一致**，否则宿主会报操作在工作区之外。
 
-   ```text
-   command: <Python解释器>
-   args: <MCP包目录>/server.py --workspace <工程工作区> --fstudio-bin <FStudio安装目录>/Bin
-   ```
+### Codex
+- **MCP 配置**：`~/.codex/config.toml` 的 `[mcp_servers.fstudio]`
+- **技能目录**：`~/.codex/skills/fstudio-skills/`
 
-4. 将生成的配置片段映射到客户端支持的格式，不覆盖整份全局配置。当前一体包脚本会在包内生成 `mcp.local.json`，但不自动注册客户端，也不自动启动FStudio。
-5. 重新连接后分别确认服务工具列表、宿主响应、活动工程和画布。服务器列出某工具而宿主拒绝操作，通常仍需核对正在运行的DLL与接口版本；排障见 [call-troubleshooting.md](call-troubleshooting.md)。
+---
 
-## 更新已有安装
+## 三、装完或升级后怎么确认真的生效了
 
-按当前授权保存工程，先确认没有其他客户端正在操作活动画布。保留工作区、工程、配置及必要资源；更新原连接对应的实际MCP包，不删除整个已使用技能目录再解压。宿主DLL被已运行进程锁定时，构建成功不等于加载成功；应正常保存并重启到匹配宿主，再刷新工具能力与模型引用。未保存工程不能为更新而强行丢弃。
+升级后必须做**两步**，缺一不可：
+1. **在 AI 客户端里重连/刷新 MCP**（让新的 Python `server.py` 生效）。
+2. **保存工程 → 关掉旧 FStudio → 重新启动**（让新的 C# `FStudioMcp.Visible.dll` 生效；如果升级时旧 FStudio 没关，安装脚本会生成 `pending-update.json`，关掉旧 FStudio 后再跑一遍 `install-visible-host.ps1` 即可）。
 
-仅更新指导文档不会修复运行中的MCP代码。是否需要构建、注册或加载新宿主，由具体调用故障和实际包决定。技能与MCP源码的许可证以取得的包和上游声明为准；FStudio软件及厂商资源仍归相应权利人，不随技能分发厂商DLL、字体、模板、许可证或用户工程。
+连上后直接调一次 `fstudio_session_overview`，确认：
+- `addin_installed: true` 且 `pending_host_restart: false`
+- `host.version_match: true` 且 `host.workspace_match: true`
+- `host.features` 里能看到新能力（如 `concurrent_pipe`、`drawing_remove_many`、`batch_extended_configs`）
+
+> 版权提醒：本仓库和技能包采用 MIT 协议，只包含本项目源码和文档，不附带任何繁易 FStudio 软件、厂商 DLL、模板或字体。

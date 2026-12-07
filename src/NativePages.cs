@@ -375,65 +375,15 @@ namespace FStudioMcp {
     return Obj("changed",changed.ToArray(),"file",extFile);
    }
    if(op=="page_configure_switch_action"){
-    object model;
+    object model;object scope;
     if(a.ContainsKey("draft_id")){
      string draftKey=S(a,"draft_id");
      if(!drawingDrafts.ContainsKey(draftKey))throw new ArgumentException("Unknown or expired draft: "+draftKey);
-     model=drawingDrafts[draftKey].Model;
+     scope=drawingDrafts[draftKey];model=drawingDrafts[draftKey].Model;
     }else{
-     model=Ref(a);
+     model=Ref(a);scope=OwningScope(S(a,"ref"));
     }
-    if(model.GetType().FullName!="Flexem.Studio.Components.Parts.SwitchPart.SwitchInfo")throw new ArgumentException("Expected a native SwitchInfo model");
-    string actionType=S(a,"action_type");
-    var swSettings=Member(model,"SwitchSettings");
-    var actions=Member(swSettings,"ActionList");
-    if(actions==null)throw new InvalidOperationException("Switch action list is not initialized");
-    if(((IEnumerable)actions).Cast<object>().Any())throw new InvalidOperationException("This initializer requires an empty action list");
-    string dataTypeName;
-    switch(actionType){
-     case "DataTransfer":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.DataTransferSwitchActions.DataTransferSwitchActionData";break;
-     case "RecipeTransfer":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.RecipeTransferSwitchActions.RecipeTransferSwitchActionData";break;
-     case "Print":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.FunctionKeyActions.PrintFuncActionData";break;
-     case "WindowOper":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.WindowOperSwitchActions.WindowOperSwitchActionData";break;
-     case "Word":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.WordSwitchActions.WordSwitchActionData";break;
-     default:throw new ArgumentException("Unsupported action_type: "+actionType);
-    }
-    // 当前原生版本的窗口动作只公开DTO构造；使用厂商Default工厂保持字段完整。
-    object action;
-    if(actionType=="WindowOper"){
-     var dto=PageStatic("Flexem.Studio.Components.Parts.SwitchNew.WindowOperSwitchActionDto","Default");
-     action=Activator.CreateInstance(Native(dataTypeName),new object[]{dto});
-    }else action=Activator.CreateInstance(Native(dataTypeName));
-    var actionName=action.GetType().FullName;
-    NativeSet(action,"ExecutionCondition","Action");
-    NativeSet(action,"Action","KeyDown");
-    // 只有传输动作具有TransferCapacity；导航/普通开关不能读取不存在的属性。
-    var capProperty=action.GetType().GetProperty("TransferCapacity");
-    var capForName=capProperty==null?null:capProperty.GetValue(action,null);
-    if(capForName!=null){NativeSet(capForName,"Type","Constant");NativeSet(capForName,"Constant",1);NativeSet(capForName,"Enable",true);}
-    var devicesSvc=Member(PageServices(),"DeviceService");
-    if(actionType=="DataTransfer"){
-     NativeSet(action,"Function","DataTransfer");
-     var dtEnum=Enum.Parse(Native("Flexem.Studio.Hmi.DataType"),"UInt16");
-     var srcFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,dtEnum,true);
-     NativeSet(srcFactory,"DataType","UInt16");
-     NativeSet(Member(srcFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("source_address")?a["source_address"]:900));
-     NativeSet(action,"SourceAddress",srcFactory);
-     var dstFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,dtEnum,true);
-     NativeSet(dstFactory,"DataType","UInt16");
-     NativeSet(Member(dstFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("target_address")?a["target_address"]:920));
-     NativeSet(action,"TargetAddress",dstFactory);
-    }else if(actionType=="RecipeTransfer"){
-     NativeSet(action,"Function","FormulaTransfer");
-     var regDtEnum=Enum.Parse(Native("Flexem.Studio.Hmi.DataType"),"UInt16");
-     var regFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,regDtEnum,true);
-     NativeSet(regFactory,"DataType","UInt16");
-     NativeSet(Member(regFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("source_address")?a["source_address"]:930));
-     NativeSet(action,"Address",regFactory);
-    }
-    NativeSet(swSettings,"UseSwitch",true);
-    CallNative(actions,"Add",action);
-    return Obj("action",DescribeOwned(action,null),"action_type",actionType,"class",actionName,"action_count",((IEnumerable)actions).Cast<object>().Count());
+    return ConfigureSwitchActionOnModel(a,model,scope);
    }
    if(op=="page_add_plc_control"){
     string controlType=S(a,"control_type");
@@ -607,6 +557,65 @@ namespace FStudioMcp {
    bool deleted=(bool)PageStatic(NativeWindowServiceType,"DeleteWindowB",settings);
    if(!deleted||(bool)CallNative(manager,"Exists",uuid)||File.Exists(file))throw new InvalidOperationException("Native page deletion was not confirmed; backup retained at "+backup);
    return Obj("deleted",true,"uuid",uuid.ToString(),"id",Member(settings,"Id"),"file",file,"backup",backup,"backup_includes_open_model",openView!=null,"native_confirmation_ui",false,"execution_mode",ExecutionMode);
+  }
+
+  /// <summary>初始化空动作列表 SwitchInfo 的原生动作，并保留所属页面/草稿作用域与撤销事务。</summary>
+  static object ConfigureSwitchActionOnModel(Dictionary<string,object>a,object model,object scope) {
+   if(model.GetType().FullName!="Flexem.Studio.Components.Parts.SwitchPart.SwitchInfo")throw new ArgumentException("Expected a native SwitchInfo model");
+   string actionType=S(a,"action_type");
+   var swSettings=Member(model,"SwitchSettings");
+   var actions=Member(swSettings,"ActionList");
+   if(actions==null)throw new InvalidOperationException("Switch action list is not initialized");
+   if(((IEnumerable)actions).Cast<object>().Any())throw new InvalidOperationException("This initializer requires an empty action list");
+   string dataTypeName;
+   switch(actionType){
+    case "DataTransfer":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.DataTransferSwitchActions.DataTransferSwitchActionData";break;
+    case "RecipeTransfer":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.RecipeTransferSwitchActions.RecipeTransferSwitchActionData";break;
+    case "Print":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.FunctionKeyActions.PrintFuncActionData";break;
+    case "WindowOper":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.WindowOperSwitchActions.WindowOperSwitchActionData";break;
+    case "Word":dataTypeName="Flexem.Studio.Hmi.Models.Components.Parts.SwitchNew.WordSwitchActions.WordSwitchActionData";break;
+    default:throw new ArgumentException("Unsupported action_type: "+actionType);
+   }
+   object action;
+   if(actionType=="WindowOper"){
+    var dto=PageStatic("Flexem.Studio.Components.Parts.SwitchNew.WindowOperSwitchActionDto","Default");
+    action=Activator.CreateInstance(Native(dataTypeName),new object[]{dto});
+   }else action=Activator.CreateInstance(Native(dataTypeName));
+   var actionName=action.GetType().FullName;
+   NativeSet(action,"ExecutionCondition","Action");
+   NativeSet(action,"Action","KeyDown");
+   var capProperty=action.GetType().GetProperty("TransferCapacity");
+   var capForName=capProperty==null?null:capProperty.GetValue(action,null);
+   if(capForName!=null){NativeSet(capForName,"Type","Constant");NativeSet(capForName,"Constant",1);NativeSet(capForName,"Enable",true);}
+   var devicesSvc=Member(PageServices(),"DeviceService");
+   if(actionType=="DataTransfer"){
+    NativeSet(action,"Function","DataTransfer");
+    var dtEnum=Enum.Parse(Native("Flexem.Studio.Hmi.DataType"),"UInt16");
+    var srcFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,dtEnum,true);
+    NativeSet(srcFactory,"DataType","UInt16");
+    NativeSet(Member(srcFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("source_address")?a["source_address"]:900));
+    NativeSet(action,"SourceAddress",srcFactory);
+    var dstFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,dtEnum,true);
+    NativeSet(dstFactory,"DataType","UInt16");
+    NativeSet(Member(dstFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("target_address")?a["target_address"]:920));
+    NativeSet(action,"TargetAddress",dstFactory);
+   }else if(actionType=="RecipeTransfer"){
+    NativeSet(action,"Function","FormulaTransfer");
+    var regDtEnum=Enum.Parse(Native("Flexem.Studio.Hmi.DataType"),"UInt16");
+    var regFactory=PageStatic("Flexem.Studio.Hmi.Models.Address.AddressData","CreateWord",devicesSvc,regDtEnum,true);
+    NativeSet(regFactory,"DataType","UInt16");
+    NativeSet(Member(regFactory,"Raw"),"MainAddress",Convert.ToUInt32(a.ContainsKey("source_address")?a["source_address"]:930));
+    NativeSet(action,"Address",regFactory);
+   }
+   var draft=scope as DrawingDraft;
+   var owner=draft==null?scope:draft.CommittedView;
+   object group=owner==null?null:BeginModelChange(owner,"MCP: switch action");
+   try{
+    NativeSet(swSettings,"UseSwitch",true);
+    CallNative(actions,"Add",action);
+    if(group!=null)CallNative(group,"Commit");
+   }catch{if(group!=null)CallNative(group,"Abort");throw;}
+   return Obj("action",DescribeOwned(action,scope),"action_type",actionType,"class",actionName,"action_count",((IEnumerable)actions).Cast<object>().Count(),"native_undo_transaction",group!=null);
   }
  }
 }

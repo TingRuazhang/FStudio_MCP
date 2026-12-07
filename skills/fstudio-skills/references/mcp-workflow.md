@@ -1,118 +1,131 @@
-# 用技能高效驱动 MCP
+# 高效驱动 FStudio MCP 实操手册
 
-## 先选择最低调用成本的通路
+这份手册讲清楚：**怎么用最少的调用把屏画完、改准、查清**，以及怎么用 `check_layout.py` 自动揪出越界、重叠和对齐毛病。
 
-先用当前连接提供的 schema 核对要用的工具。以下名称是 FStudio MCP 的业务名，连接器可能加命名空间。只缺一个新接口时使用兼容通路，不把接口缺失误判为工程损坏。
+---
 
-| 能力缺失 | 兼容通路 |
+## 一、优先走最快通道（以及旧版本怎么降级）
+
+连上后先调 `fstudio_session_overview` 看一眼 `host.features`，确认当前宿主已加载最新插件。如果遇到老版本宿主少了某个新工具，按下面替换，别硬调不存在的接口：
+
+| 缺少哪个新功能 | 老版本替代做法 |
 | --- | --- |
-| `fstudio_canvas_snapshot` | `canvas_state` 取 graphics 句柄，`model_get` 分页取成员，再分批 `model_get_many` 读取 Comment、UniqueId 和 Position 四字段 |
-| `fstudio_model_get_many` 或点路径 | 用 `model_get` 逐层发现，缓存本会话中间句柄；不重复读取同一分支 |
-| `fstudio_model_apply_many` | 将共用属性展开成一次 `model_set_many`，遵守总项数限制 |
-| `fstudio_canvas_create_many` | 每控件一次 prepare、一批关联属性、一次 commit；不逐属性保存 |
+| `fstudio_session_overview` | 依次调 `visible_state` → `pages_list` → `canvas_snapshot` |
+| `fstudio_canvas_snapshot` | `canvas_state` 取 `graphics` 句柄 → `model_get` 分页读成员 → `model_get_many` 读 `Comment`/`UniqueId`/`Position` |
+| `fstudio_canvas_create_many` | 单个控件走 `canvas_prepare` → `model_set_many` → `canvas_commit` |
+| `fstudio_canvas_remove_many` | 逐个调 `fstudio_canvas_graphic_remove` |
+| `fstudio_model_apply_many` | 展开成一次 `fstudio_model_set_many`（总计不超过 100 项） |
+| `wait_seconds` 参数 | 用 `fstudio_visible_job` / `fstudio_build_status` 查同一个 ID 直到终态 |
 
-Python 服务与宿主 DLL 必须同时支持新操作。DLL 被旧进程锁定时保留更新文件，正常保存和重启后加载；不要关闭用户未保存的工程来换取提速。
+> 升级提醒：Python 代码更新后要重连 MCP，C# 插件更新后要**先保存工程、关掉旧 FStudio、再重启**；如果 `session_overview` 显示 `pending_host_restart: true`，说明旧 FStudio 占着 DLL 没放手，重开宿主再运行安装脚本即可生效。
 
-## 活动画布与真实模型
+---
 
-同一宿主的活动工程、活动页和草稿是共享状态。多人或多代理协作时，页面切换、草稿准备/配置/释放、保存和重开应由一个操作者连续完成；其他工作可并行查离线文件或类型元数据。开始时约定短时独占活动画布，结束前释放草稿并报告完成，不让多个客户端交错切页。
+## 二、管好共享画布：别让多人/多任务互相打架
 
-`page_uuid` 是核对当前页的守卫，不是自动定位或切页指令。模型引用还存在，也可能已不属于当前页；草稿在创建页之外可能无法配置或释放。清理失败时记录草稿ID和原页，先协调回原页再释放，不能为绕过作用域保护重新创建第二个草稿。工程重开后重新发现句柄。
+同一个 FStudio 进程里，**当前打开的工程、当前页、未提交的草稿都是共用的**：
+- 切页、建草稿、改控件、保存、重开这一串动作，必须由**一个任务连续做完**，不要和其他修改画布的任务交错运行。
+- 只读查资料（查 `catalog`、读离线 XML、跑 `check_layout.py`）可以随便并行。
+- 传 `page_uuid` 是为了**防改错页**（像一把安全锁），它**不会**自动帮你切页；切页请显式调 `fstudio_page_open` 或 `fstudio_public_page_open`。
+- 重开工程后，旧 `$ref` 句柄全部作废，直接调 `fstudio_canvas_snapshot` 按名字重新取。
 
-类型catalog/DTO schema用于文件字段与序列化；实际配置路径以当前模型 getter、setter及可调用工厂为准。用 `model_inspect` 确认公开成员，再用 `model_get_many` 读相关路径；空子对象需通过已支持的初始化入口生成。不要把 XML 的嵌套路径、DTO名、旧控件的地址模型或方法签名直接套给新控件。
+---
 
-批量更新前区分同名别名和不同子对象，避免对同一原生属性重复赋值；覆盖已有控件时更新实际配置，不能因为名称存在就跳过地址、量程或样式修复。只读回读脚本可逐页打开既有页并恢复原页，但不能夹带模型写入、保存或测试值注入。
+## 三、接手旧页面 / 局部修改：4 步搞定
 
-异步超时、宿主加载与作用域错误的恢复顺序见 [call-troubleshooting.md](call-troubleshooting.md)。数值精度、地址身份、动态弧长和独立端口保存见 [fstudio-native.md](fstudio-native.md)，只读当前问题相关章节。
+1. **找控件并顺带看值**：调 `fstudio_canvas_snapshot`，带上 `page_uuid` 防错页，可用 `names`、`name_prefix`（如 `"card1."`）或 `types`（如 `["NumericCharInfo"]`）精准筛选，还能传 `members`（最多 10 个点路径）一次把属性值带出来。
+   - 如果返回里有 `missing_names` 或 `duplicate_names`，先弄清为什么少名字/重名，**不要盲目挑第一个改**。
+2. **补读其余字段**：快照里已经有名字、UUID、类型、坐标和宽高，不用再重复读；要看其他属性，打包进 1 次 `fstudio_model_get_many`（最多 100 项）。
+3. **打包修改或删除**：
+   - 多个控件设**同样的值**（比如统一宽 180、背景色一致）→ `fstudio_model_apply_many`（展开总数 <= 100）。
+   - 多个控件设**不同的值**（比如排一行坐标）→ `fstudio_model_set_many`（<= 100 项）。
+   - 要清掉一批旧控件 → `fstudio_canvas_remove_many`（<= 100 个，1 个撤销步）。
+4. **收尾核对**：快速操作现在默认在宿主里等最多 1.5 秒，大多数一次就能直接拿到 `completed` 结果；如果碰到慢操作返回 `job_id`，用 `fstudio_visible_job(job_id, wait_seconds=15)` 等同一个任务，**别重发写操作**。做完一个逻辑块再统一 `fstudio_visible_save`。
 
-## 接续和局部修复
+> 易混提醒：编辑器模型里的路径是 `Position.Width`，**不是** XML 里的 `DisplaySettings.Position`。不确定属性名时，对着对象调一次 `fstudio_model_inspect` 看真实公开属性。
 
-1. 根据实际工程及当前页确认 UUID。按稳定名称请求 `canvas_snapshot`，传 `page_uuid` 防止读错活动页。返回 `missing_names` 与 `duplicate_names` 时先处理身份，不选第一个同名控件。
-2. 快照已有名称、UUID、类型、坐标和尺寸，不再为这些字段逐个 `model_get`。只对额外的已知属性调用 `model_get_many`，每批最多 100 项。
-3. 相同修改用 `model_apply_many`；不同修改用 `model_set_many`。全部目标在同页或同草稿内，展开后最多 100 个属性。不要拆成每个字段一次调用。
-4. 等待同一 `job_id` 到终态；只回读本轮改过的属性及受影响的邻接布局。完成一个逻辑批次再保存；仅对涉及的行为重开、编译或模拟。
+---
 
-`canvas_snapshot` 是当前页顶层控件的几何数据，不是截图：不包含继承的公共组件，也不展开组内子控件。`index` 是当前集合次序，不是稳定身份或触摸层级证据。编辑器对象路径是 `Position.Width` 等，不能从 XML 的 `DisplaySettings.Position` 猜路径。
+## 四、批量创建控件（`fstudio_canvas_create_many`）省心用法
 
-## 批量创建
+- **容量上限**：单批 1～30 个控件、最多 20 个 `presets`；单个控件最多 60 个 `properties`、8 个本地地址、8 个 Modbus RTU 地址；全批展开最多 1,200 个属性。
+- **工具名可简写**：直接写 `"StaticTextTool"`、`"NumericCharTool"`、`"RectangleTool"`、`"BitLampTool"`、`"SwitchTool"`，不用背长长的 `Flexem.Studio.GraphicsDesigner.Tools.`。
+- **合并规则**：`presets` 里放共用样式和模式（别把上一工程的 UUID 或未经核对的设备地址写进通用预设）；控件自身写的字段会覆盖预设里的同名字段，坐标 `x/y/width/height` 和唯一 `name` 必须每个控件自己写。
+- **一站式内联配置**：不用建完控件再一个个调配置工具，以下 5 项都可以在批量创建时（或预设里）**直接写进去**：
+  - `local_addresses`：本地位/字寄存器
+  - `modbus_rtu_addresses`：本工程已启用串口的 Modbus RTU 4X 地址（位地址加 `bit: 0..15`）
+  - `numeric_zoom`：数值倍率/偏移（`NumericCharTool`）
+  - `numeric_limits`：数值上下限常量，`use_limit: true`（`NumericCharTool`）
+  - `bit_switch` 或 `switch_action`：开关动作初始化（`SwitchTool`，二选一）
+- **静态文字注意**：`text` / `text_style` 仅用于 `StaticTextTool`，且 `text` 不能为空白；其他按钮/指示灯的标题要走各自真实模型属性。
+- **盯紧 `bounds_adjusted`**：FStudio 会按字号、字库和数字位数自动撑大控件，返回 `bounds_adjusted: true` 时一定要看 `actual_bounds`，别让撑大的文字把旁边单位挤歪；保存重开后再回读一次确认最终尺寸。
 
-同一工具和模式有已验证样本后，把文字、样式、地址与最终边界组成声明。预设只复用设计及模式，不携带上一工程的 UUID、设备 ID 或未经核对的控制动作。
+> 完整 JSON 模板直接抄 [recipes.md](recipes.md)。
 
-`fstudio_canvas_create_many` 参数示例（本地地址仅演示用，交付前按真实点表配置）：
+---
 
-```json
-{
-  "presets": {
-    "input": {
-      "tool": "Flexem.Studio.GraphicsDesigner.Tools.NumericCharTool",
-      "tool_properties": {"OperationAttrib": "NumericInput"},
-      "properties": [
-        {"member": "NormalData.IntegerValue", "value": 4},
-        {"member": "NormalData.DecimalValue", "value": 1}
-      ]
-    }
-  },
-  "widgets": [
-    {
-      "name": "settings.target", "preset": "input",
-      "x": 240, "y": 120, "width": 180, "height": 56,
-      "local_addresses": [{"member": "NormalData.ReadAddress", "address": 120}]
-    },
-    {
-      "name": "settings.caption", "tool": "Flexem.Studio.GraphicsDesigner.Tools.StaticTextTool",
-      "text": "目标值", "text_style": {"font_size": 18, "color": "#FFE0EDF8"},
-      "x": 24, "y": 120, "width": 200, "height": 56
-    }
-  ]
-}
+## 五、公共页与业务页怎么分工
+
+画多页工程前，先列一张简单分工表（心里有数就行）：
+- **公共页**（`fstudio_public_page_open`）：放全局底色、顶栏、导航按钮、系统时间。
+- **业务页**：只放这一页自己的工艺图、参数表、曲线和按钮，**绝不重复画公共栏**。
+- **快照注意**：`fstudio_canvas_snapshot` 只看“当前这一页自己顶层的控件”，不包含继承来的公共页内容，也不展开编组内部。所以不能只看子页快照没菜单就以为公共菜单丢了——要**进离线模拟切页看合在一起的效果**。
+
+---
+
+## 六、用 `check_layout.py` 自动查越界、重叠和对齐
+
+脚本完全只读，不连宿主、不改工程。支持把 `fstudio_canvas_snapshot` 的输出 JSON（不管是原始快照还是 MCP 的 `{status, result}` 包装）直接存盘来查。
+
+### 用法 1：零配置一键体检（`--auto-audit`）
+
+不用手写计划文件，马上查出：**超出屏幕边界、未命名控件、重名控件**：
+```powershell
+python <skill-dir>/scripts/check_layout.py --snapshot <task-dir>/snapshot.json --auto-audit
 ```
+想顺便把页面上所有互相重叠的控件也列出来，加上 `--check-overlaps` 即可（注意底板矩形和上面文字的重叠会一并提示，适合用来排查非预期的文字撞车）。
 
-每批 1–30 控件，最多 20 个预设；每控件最多 60 个属性、8 个本地地址，全批最多 1,200 个属性。`tool_properties` / `text_style` 按字段合并，`properties` / `local_addresses` 按路径合并，控件值覆盖预设。名称、坐标、尺寸逐控件明确填写；不要把身份或 Position 填进属性预设。
+### 用法 2：按布局计划精准验收（`--plan`）
 
-静态文字的 `text` / `text_style` 初始化当前语言条目，保留原生可编辑文本；它们只适用于 `StaticTextTool`，不等于自动翻译。其他控件的按钮标题、状态图、语言和动作要使用该控件真实模型配置，不能生搬静态文字路径。
-
-批量接口先配置草稿，最后施加边界并插入。返回 `bounds_adjusted: true` 表示原生实际尺寸不同：检查字库、位数、字号、字重和最小尺寸，再调整相邻单位与卡片留白。实测某中英文标题从 140 扩为 174；这是特定字体与内容的结果，不是统一补偿常数。保存重开可能触发额外的原生计算，因此交付前还要回读一次。
-
-特殊初始化器（状态按钮动作、采样绑定、图库资源等）不在批量声明支持范围内时，先走原有草稿通路，不靠任意方法调用或 XML 猜测绕过。创建接口不是 upsert：续做先查名称，已存在就更新。超时只查原任务；不要改名再创建来掩盖未知结果。
-
-## 共享所有权与交互质量
-
-跨页面工程只维护一份简短所有权表：公共页拥有背景、全局标题及导航；业务页拥有各自内容；键盘与弹窗按原生机制处理。公共页图元不再出现在业务页的生成声明中。名称可使用 `shared.*` 与业务页前缀，但应沿用已有项目规范。
-
-检查两层证据：先分别读取所有者与业务页自身的控件，确认没有重复定义；再模拟切页确认公共层合成、选中状态、遮挡和触摸命中。快照不合成公共层，不能证明菜单已经显示或按键可用。当前批量创建和 page_* 修改接口保护保留页；不能绕过保护，也不能以每页复制公共栏作为替代。按已支持的公共页编辑机制实现，接口确实缺失时单独报告该限制。
-
-输入必须是原生 Input 模式并配置真实类型、地址、缩放、限值和键盘；保存 `NumericInput` 只证明模式持久化，还要验证点按、提交、取消与越界。菜单或按钮优先让原生状态控件承载图片/文字和动作；不能把指示灯的存在当成切页或写入功能已完成。文字、单位和动态数值保持原生；仅必要插画使用经 alpha 检查的透明素材。
-
-## 自动检查显式布局约束
-
-将 `canvas_snapshot` 的工具成功结果保存为 JSON；若返回任务句柄，先等待得到实际快照。采集同页所有分页至 `next_offset: null`，采集期间不修改画布。脚本拒绝未采完、混页、筛选快照和重复 UUID，不对不完整数据给出布局通过结论。
-
-约束文件只写本轮要验证的内容，示例 UUID 必须替换为快照中的真实值：
+把本页要检查的预期写进 `layout-plan.json`（下面每项都是可选的，需要啥写啥）：
 
 ```json
 {
-  "page_uuid": "00000000-0000-0000-0000-000000000001",
+  "page_uuid": "填快照里真实的页面 UUID",
   "tolerance": 1,
+  "check_bounds": true,
   "expected": [
     {"name": "settings.target", "bounds": {"x": 240, "y": 120, "width": 180, "height": 56}},
     {"name": "settings.caption", "type": "Flexem.Studio.Components.Graphicses.StaticTextInfo"}
   ],
   "forbidden_names": ["shared.background", "shared.header", "shared.navigation"],
-  "align": [{"edge": "top", "names": ["settings.caption", "settings.target"]}],
-  "gaps": [{"axis": "x", "before": "settings.caption", "after": "settings.target", "min": 12}]
+  "align": [
+    {"edge": "center_y", "names": ["settings.caption", "settings.target"]},
+    {"edge": "left", "names": ["settings.caption", "settings.caption2"]}
+  ],
+  "gaps": [
+    {"axis": "x", "before": "settings.caption", "after": "settings.target", "min": 12, "max": 24}
+  ],
+  "no_overlap": [
+    ["settings.caption", "settings.target", "settings.unit"]
+  ],
+  "same_size": [
+    {"dimension": "both", "names": ["card1.bg", "card2.bg", "card3.bg"]}
+  ]
 }
 ```
 
-```text
-python <skill-dir>/scripts/check_layout.py --snapshot <task-dir>/snapshot.json --plan <task-dir>/layout-plan.json
+运行命令（如果一页超过 100 个控件有分页，把每一页都用 `--snapshot` 传进去，直到 `next_offset: null`）：
+```powershell
+python <skill-dir>/scripts/check_layout.py --snapshot page-0.json --snapshot page-100.json --plan layout-plan.json
 ```
 
-分页时重复 `--snapshot`，例如 `--snapshot page-0.json --snapshot page-100.json`。退出码 0 表示声明范围无差异，1 表示发现问题，2 表示输入不完整或无效。结果写到标准输出，不修改源文件或工程。`expected.type` 为完整原生模型名，不是工具名；`forbidden_names` 应来自所有权表，不仅照抄示例的三个名字。
+规则说明：
+- `check_bounds: true`：自动查所有控件是否超出页面 `0..width` / `0..height`。
+- `align.edge`：支持 `left`、`right`、`top`、`bottom`、**`center_x`**、**`center_y`**。
+- `gaps`：`axis` 填 `x` 或 `y`，检查 `after` 起点减去 `before` 末端是否 >= `min`（可选同时限制 <= `max`）。
+- `no_overlap`：声明同一组里不能打架重叠的控件名单（也支持写 `{"names": [...], "min_gap": 4}` 要求留最小缝隙），不会误报背景卡片和文字的正常叠放。
+- `same_size`：检查一组控件是否等宽（`width`）、等高（`height`）或宽高全等（`both`）。
+- 退出码：`0` = 全部通过，`1` = 查出问题（JSON 里带 `issue_counts` 分类汇总），`2` = 输入文件残缺或格式错误。
 
-`align.edge` 支持 left/right/top/bottom；`gaps.axis` 支持 x/y，检查 after 的起点减去 before 的末端是否至少为 min。只对声明的对象关系做检查，不将背景与卡片等合法重叠全部判错。不分析组内子对象、旋转轮廓、字形基线或像素颜色；这些仍用相关模型和运行截图检查。
-
-## 续做时只保存有用事实
-
-复杂制作在任务目录复用一份现有记录：工程/原生版本、参考版本、页面 UUID 与所有权、稳定控件名、已验证路径与预设、必要素材与点表、最后任务 ID、验证层级及下一处具体差异。句柄仅作本会话缓存，不作为持久身份。小修复不强制新建记录，更不为每个调用生成一个脚本或报告。
-
-验收通过后保留工程与必需资源，过程脚本集中在任务目录。性能对比同时记录调用次数和本地耗时，排除 AI/网络时间的测试不能当作整页制作提速倍数；样本成功不能推广为所有控件模式正常。
+> 提醒：`check_layout.py` 只看顶层矩形框数据，看不到编组内部、字有没有缺字、透明边有没有毛刺——最终交付仍需结合离线模拟截图确认。

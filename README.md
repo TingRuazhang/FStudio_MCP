@@ -6,13 +6,13 @@
 
 > 本项目采用 [MIT 许可证](LICENSE)，允许商用、修改、分发和售卖，须保留版权及许可声明。
 
-## 最新更新 · v2026.10.14
+## 最新更新 · V1.0.0 rc
 
-- 修复字内位地址转本地位地址的残留模式，补充直接 Modbus RTU 地址绑定及原生数值倍率、限值初始化。
-- 新增编译产物离线预览：核对当前源码和输出哈希后启动官方模拟器，保留记录，不重复编译；截图与进程关闭只作用于已核实归属的离线预览。
-- 完善 **Fstudio_skills 完整包**：补充异步任务续查、宿主版本核对、数值符号/缩放、动态圆环和透明通道等排障与验收说明。
+- **大幅提速与减少轮询**：C# 宿主升级为并发命名管道与默认 1500 ms 非阻塞等待；`fstudio_visible_start`、`fstudio_visible_job`、`fstudio_build_status` 支持 `wait_seconds` 服务端直等；离线 DTO 桥接改为按需懒加载，不再常驻空跑进程；`tools/list` 工具描述精简压缩 75.7%。
+- **更强的批量与一站式能力**：新增 `fstudio_session_overview`（一呼看清工程/页面/串口设备/宿主状态）、`fstudio_drawing_tools`（查控件短名与属性枚举）、`fstudio_canvas_remove_many`（原子批量删除）；`fstudio_canvas_create_many` 支持控件短名（如 `StaticTextTool`/`NumericCharTool`/`SwitchTool`）及一步内联配置 Modbus RTU 地址、数值倍率、限值、位开关与切页动作；`fstudio_canvas_snapshot` 支持 `name_prefix`/`types` 过滤与 `members` 顺带读属性。
+- **全面通俗化的 Fstudio_skills 完整包**：全套技能文档改写为直白实操表述，新增常用控件速查配方 [recipes.md](skills/fstudio-skills/references/recipes.md)，升级 [check_layout.py](skills/fstudio-skills/scripts/check_layout.py) 支持 `--auto-audit` 零配置体检、页面越界检测、居中对齐、`no_overlap` 与 `same_size`。
 
-查看 [完整更新说明与升级步骤](CHANGELOG.md)，或前往 [GitHub Release](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v2026.10.14) 下载源码和技能包。批量静态文字要求非空白 `text`，批量创建属性只接受标量；需要分步填写文字或配置复杂对象时使用 `fstudio_canvas_prepare`。
+查看 [完整更新说明与升级步骤](CHANGELOG.md)，或前往 [GitHub Release](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.0.0-rc) 下载源码和技能包。批量静态文字要求非空白 `text`，批量创建属性只接受标量；需要分步填写文字或配置复杂对象时使用 `fstudio_canvas_prepare`。
 
 ## 功能
 
@@ -29,7 +29,7 @@
 
 > 创建一个用于学习的电机监控界面，包含标题、启动和停止按钮、状态灯与转速显示。使用本地寄存器，保存到新工程并检查原生编译结果。
 
-当前注册85个唯一MCP工具，完整参数以 `tools/list` 返回内容为准。批量操作的用法见 [批量生成与回读](docs/batch-generation.md)，新地址、数值与离线预览接口见 [原生调用可靠性](docs/native-reliability.md)，具体控件支持情况见下方验证范围。
+当前注册 88 个唯一 MCP 工具，完整参数以 `tools/list` 返回内容为准。批量操作的用法见 [批量生成与回读](docs/batch-generation.md)，新地址、数值与离线预览接口见 [原生调用可靠性](docs/native-reliability.md)，常用控件模板见 [速查配方](skills/fstudio-skills/references/recipes.md)，具体控件支持情况见下方验证范围。
 
 ## 环境要求
 
@@ -87,11 +87,11 @@ cd FStudio_MCP
 
 ## 操作流程
 
-1. 调用 `fstudio_visible_start` 连接或启动宿主。返回 `starting` 后继续查询只读状态；若状态也返回任务ID，等待同一任务完成后再创建或打开工程，不重复启动宿主。
-2. 使用 `fstudio_canvas_snapshot` 读取当前页的控件名称、UUID 和实际边界。创建常用控件时，优先用 `fstudio_canvas_create_many` 一次提交布局与预设；特殊配置仍可使用 `fstudio_canvas_prepare`、模型接口和 `fstudio_canvas_commit`，不用的草稿用 `fstudio_canvas_discard` 清理。
-3. 已知属性用 `fstudio_model_get_many` 批量回读；同一组设置用 `fstudio_model_apply_many`，不同设置用 `fstudio_model_set_many`。属性支持 `Position.Width` 这样的点路径。先检查响应状态：已完成就消费 `result`，尚未完成则用 `fstudio_visible_job` 查询同一 `job_id`，不要重复提交写操作。
+1. 调用 `fstudio_session_overview` 一眼看清工作区工程、宿主状态、页面列表及本地/Modbus RTU 设备信息；宿主未启动时调用 `fstudio_visible_start(wait_seconds=15)` 一次等就绪。
+2. 不确定控件名或属性枚举时调用 `fstudio_drawing_tools`；使用 `fstudio_canvas_snapshot` 读取当前页控件（支持 `names`/`name_prefix`/`types` 过滤与 `members` 顺带读属性）。批量新建常用控件优先用 `fstudio_canvas_create_many`（支持短工具名、`presets` 及一步内联配置地址/倍率/限值/开关动作）；特殊控件走 `fstudio_canvas_prepare` → 配置 → `fstudio_canvas_commit`，废弃草稿用 `fstudio_canvas_discard` 清理。
+3. 已知属性用 `fstudio_model_get_many` 批量回读；共用设置用 `fstudio_model_apply_many`，差异设置用 `fstudio_model_set_many`，批量删除用 `fstudio_canvas_remove_many`。快速写操作默认直接返回 `completed/result`，慢操作返回 `job_id` 时用 `fstudio_visible_job(job_id, wait_seconds=15)` 续查同一任务，不要重复提交写操作。
 4. 调用 `fstudio_visible_save` 保存工程。模型句柄属于当前会话，重开工程后重新获取。
-5. 调用 `fstudio_build_start`，再用 `fstudio_build_status` 查询。检查 `compiler_success`、`cleanup_complete`、`cleanup_errors` 和产物哈希；取消后也应继续查询至终态。
+5. 调用 `fstudio_build_start`，再用 `fstudio_build_status(build_id, wait_seconds=20)` 一次等到终态。检查 `compiler_success`、`cleanup_complete`、`cleanup_errors` 和产物哈希；取消后也应继续查询至终态。
 6. 需要实际运行验收时，将成功编译的 `build_id` 传给 `fstudio_simulate_compiled`。在离线模拟器中操作页面，等待刷新后用 `fstudio_simulator_capture` 取图；结束后请求关闭模拟窗口，核实退出，再关闭对应辅助进程。
 
 后台页面接口支持非保留的 Basic 页面，公共页使用独立的 `fstudio_public_page_open`；离线文件编辑前应关闭目标工程。隔离编译使用已保存工程的快照，产物位于 `artifacts/isolated-jobs`，不会覆盖编辑器工程。`simulate_compiled` 会把已核实输出安装到当前工程 `Bin`，然后启动离线预览；两者是独立操作。
@@ -106,7 +106,7 @@ cd FStudio_MCP
 
 [Fstudio_skills](skills/fstudio-skills/SKILL.md) 将工艺/原型拆解、公共页面所有权、MCP 工具选择、批量制作和分层验收连成可执行流程，适用于不同 HMI 工程。技能中的 `check_layout.py` 只读检查快照的尺寸、对齐、间距和公共组件禁入名单，不修改工程或调用硬件。
 
-推荐下载 Release 中的 [Fstudio_skills.zip](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v2026.10.14/Fstudio_skills.zip)：解压后的 `fstudio-skills` 为根目录，`mcp/` 位于技能内部，包含独立运行所需源码。按 [内置 MCP 接入说明](skills/fstudio-skills/references/bundled-mcp.md) 构建并接入客户端；仅加载技能不会自动注册 MCP。
+推荐下载 Release 中的 [Fstudio_skills.zip](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.0.0-rc/Fstudio_skills.zip)：解压后的 `fstudio-skills` 为根目录，`mcp/` 位于技能内部，包含独立运行所需源码。按 [内置 MCP 接入说明](skills/fstudio-skills/references/bundled-mcp.md) 构建并接入客户端（支持 Antigravity `~/.gemini/config/` 与 Codex `~/.codex/`）；仅加载技能不会自动注册 MCP。
 
 已有独立 MCP 连接时，也可只使用仓库的 `skills/fstudio-skills` 技能目录。Codex 的技能目录为 `~/.codex/skills/fstudio-skills`。调用示例：“使用 $fstudio-skills 根据原型增量修改触摸屏，复用公共页面，并检查布局与原生交互。”详细参考按需加载，无需把整个工具或属性目录发给 AI。
 

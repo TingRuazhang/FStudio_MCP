@@ -23,18 +23,22 @@ namespace FStudioMcp {
   static Dispatcher dispatcher;
   const string ExecutionMode="background_with_live_canvas";
   // 端点与健康检查共用 API 版本，便于客户端分辨磁盘已更新但宿主仍加载旧 DLL 的情况。
-  const string ApiVersion="0.5.0";
+  const string ApiVersion="1.0.0-rc";
   // 仅公布实际已实现的通用宿主操作，不把缺失能力或私有扩展声明为可调用接口。
-  static readonly string[] HostFeatures={"drawing_snapshot","drawing_create_many","read_members","apply_members","member_paths","inline_job_result",
+  static readonly string[] HostFeatures={"drawing_snapshot","drawing_snapshot_filters","drawing_create_many","batch_extended_configs","drawing_remove_many","drawing_tools","read_members","apply_members","member_paths","inline_job_result","inline_wait_ms","concurrent_pipe",
    "page_open_public","drawing_configure_modbus_rtu_address","drawing_configure_numeric_zoom","drawing_configure_numeric_limits",
    "build_start","build_status","build_cancel","build_diagnostics","task_render_canvas","task_simulate_offline",
    "task_simulate_compiled_offline","task_simulator_capture","task_simulator_close","task_compiled_helper_close"};
   static readonly object gate=new object();
+  static readonly object logGate=new object();
   static readonly Dictionary<string,Dictionary<string,object>> jobs=new Dictionary<string,Dictionary<string,object>>();
+  static readonly Queue<string> jobOrder=new Queue<string>();
+  const int MaxRetainedJobs=500;
   static Dictionary<string,Type> commands;
   // 仅缓存已经加载的类型元数据；查找失败不缓存，允许 FStudio 后续加载插件。
   static readonly ConcurrentDictionary<string,Type> nativeTypes=new ConcurrentDictionary<string,Type>(StringComparer.Ordinal);
   static string workspace, stateDir, pipeName;
+  static PipeSecurity pipeSecurity;
   static Dictionary<string,object> Obj(params object[] values) {var d=new Dictionary<string,object>();for(int i=0;i<values.Length;i+=2)d[(string)values[i]]=values[i+1];return d;}
   static string S(Dictionary<string,object> a,string key) {return Convert.ToString(a[key]);}
   static JavaScriptSerializer Json() {return new JavaScriptSerializer{MaxJsonLength=8000000};}
@@ -45,14 +49,16 @@ namespace FStudioMcp {
    workspace=Path.GetFullPath(S(config,"workspace")).TrimEnd('\\')+"\\";
    stateDir=Path.GetFullPath(S(config,"state_directory"));Directory.CreateDirectory(stateDir);
    pipeName="fstudio-mcp-"+Process.GetCurrentProcess().Id;
+   pipeSecurity=new PipeSecurity();
+   pipeSecurity.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User,PipeAccessRights.FullControl,AccessControlType.Allow));
    Log("宿主接口已启动。后台执行，仅原生画布显示绘图变化。");
    File.WriteAllText(Path.Combine(stateDir,"endpoint.json"),Json().Serialize(Obj("pipe",pipeName,"pid",Process.GetCurrentProcess().Id,"workspace",workspace,"version",ApiVersion,"execution_mode",ExecutionMode,"visible_log",false)),new UTF8Encoding(false));
    new Thread(Listen){IsBackground=true,Name="FStudio MCP pipe"}.Start();
   }
-  static void Log(string text) {File.AppendAllText(Path.Combine(stateDir,"visible-host.log"),DateTime.Now.ToString("o")+" "+text+Environment.NewLine,Encoding.UTF8);}
+  static void Log(string text) {lock(logGate)File.AppendAllText(Path.Combine(stateDir,"visible-host.log"),DateTime.Now.ToString("o")+" "+text+Environment.NewLine,Encoding.UTF8);}
   // PNG 导出只观察既有画布或已拥有的模拟器，不保存/切换工程；这两项沿用只读观察权限。
   // compiled preflight 会授权服务端安装 Bin，不能因为该阶段自身只读就绕过编译所有权。
-  static bool IsReadOnly(string op) {return op=="state"||op=="commands"||op=="output"||op=="inspect_object"||op=="read_member"||op=="read_members"||op=="drawing_snapshot"||op=="drawing_state"||op=="drawing_catalog"||op=="build_status"||op=="build_diagnostics"||op=="pages_list"||op=="task_render_canvas"||op=="task_simulator_capture";}
+  static bool IsReadOnly(string op) {return op=="state"||op=="commands"||op=="output"||op=="inspect_object"||op=="read_member"||op=="read_members"||op=="drawing_snapshot"||op=="drawing_state"||op=="drawing_catalog"||op=="drawing_tools"||op=="build_status"||op=="build_diagnostics"||op=="pages_list"||op=="page_sampling_list"||op=="task_render_canvas"||op=="task_simulator_capture";}
   /// <summary>复用运行中程序集的类型元数据，减少每个控件重复扫描所有程序集的开销。</summary>
   static Type Native(string name) {
    Type cached;if(nativeTypes.TryGetValue(name,out cached))return cached;
@@ -97,6 +103,7 @@ namespace FStudioMcp {
    if(op=="pages_list"||op.StartsWith("page_"))return NativePageOperation(a);
    if(op=="state")return LiveState();
    if(op=="output")return Output();
+   if(op=="drawing_tools")return ListDrawingTools(a);
    if(op.StartsWith("drawing_"))return DrawingOperation(a);
    if(op=="create_project")return CreateProject(a);
    if(op=="inspect_object"||op=="read_member"||op=="read_members"||op=="set_member"||op=="set_members"||op=="apply_members"||op=="invoke_method"||op=="native_factory")return ModelOperation(a);
@@ -133,7 +140,21 @@ namespace FStudioMcp {
    if(op=="health")return Obj("pid",Process.GetCurrentProcess().Id,"pipe",pipeName,"host_initialized",true,"workspace",workspace,"version",ApiVersion,"features",HostFeatures,"execution_mode",ExecutionMode,"visible_log",false);
    if(op=="job") {lock(gate){Dictionary<string,object> j;if(!jobs.TryGetValue(S(a,"job_id"),out j))throw new ArgumentException("Unknown job");return new Dictionary<string,object>(j);}}
    var timer=Stopwatch.StartNew();
-   var id=Guid.NewGuid().ToString("N");var job=Obj("job_id",id,"operation",op,"status","queued");lock(gate)jobs[id]=job;
+   int waitMs=1500;
+   if(a.ContainsKey("wait_ms")){
+    try{waitMs=Math.Max(0,Math.Min(5000,Convert.ToInt32(a["wait_ms"])));}
+    catch{waitMs=1500;}
+   }
+   var id=Guid.NewGuid().ToString("N");var job=Obj("job_id",id,"operation",op,"status","queued");
+   lock(gate){
+    jobs[id]=job;jobOrder.Enqueue(id);
+    while(jobs.Count>MaxRetainedJobs&&jobOrder.Count>0){
+     var oldId=jobOrder.Peek();
+     Dictionary<string,object> oldJob;
+     if(jobs.TryGetValue(oldId,out oldJob)&&(S(oldJob,"status")=="queued"||S(oldJob,"status")=="running"))break;
+     jobOrder.Dequeue();jobs.Remove(oldId);
+    }
+   }
    dispatcher.BeginInvoke(new Action(()=>{
     var queuedMs=timer.Elapsed.TotalMilliseconds;
     lock(gate){job["status"]="running";job["queue_ms"]=queuedMs;}
@@ -156,27 +177,32 @@ namespace FStudioMcp {
      try{if(writeLog||status=="failed")Log(status+" "+op);}catch(Exception){/* 诊断日志不可使 UI 调度器崩溃或改变已经发布的终态。 */}
     }
    }),op=="build_diagnostics"?DispatcherPriority.ContextIdle:DispatcherPriority.Normal);
-   // 只在独立管道线程短等 40 ms，不阻塞 UI，不改变任务身份，也不重试修改。
-   // 常见小操作可在首次应答携带结果；慢操作仍立即交还原 job_id 供后续查询。
+   // 独立工作线程按 waitMs 短等（默认 1500 ms，完成后由 Monitor.PulseAll 立即唤醒），
+   // 不阻塞 UI 调度，也不阻塞并发管道监听；慢操作仍立即交还原 job_id 供后续查询。
    lock(gate){
     while(S(job,"status")=="queued"||S(job,"status")=="running"){
-     int remaining=40-(int)timer.ElapsedMilliseconds;if(remaining<=0)break;
+     int remaining=waitMs-(int)timer.ElapsedMilliseconds;if(remaining<=0)break;
      Monitor.Wait(gate,remaining);
     }
     return new Dictionary<string,object>(job);
    }
   }
+  static void HandlePipeClient(object state) {
+   var pipe=(NamedPipeServerStream)state;
+   try{
+    using(pipe)using(var reader=new StreamReader(pipe,new UTF8Encoding(false),false,8192,true))using(var writer=new StreamWriter(pipe,new UTF8Encoding(false),8192,true){AutoFlush=true}){
+     string line=reader.ReadLine();if(line==null)return;
+     try{var result=Handle(Json().Deserialize<Dictionary<string,object>>(line));writer.WriteLine(Json().Serialize(Obj("ok",true,"data",result)));}
+     catch(Exception e){writer.WriteLine(Json().Serialize(Obj("ok",false,"error",e.Message)));}
+    }
+   }catch(Exception e){lock(logGate)File.AppendAllText(Path.Combine(stateDir,"host-errors.log"),e.ToString()+Environment.NewLine);}
+  }
   static void Listen() {
    while(true)try{
-    var security=new PipeSecurity();security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User,PipeAccessRights.FullControl,AccessControlType.Allow));
-    using(var pipe=new NamedPipeServerStream(pipeName,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.None,8192,8192,security)){
-     pipe.WaitForConnection();using(var reader=new StreamReader(pipe,new UTF8Encoding(false),false,8192,true))using(var writer=new StreamWriter(pipe,new UTF8Encoding(false),8192,true){AutoFlush=true}){
-      string line=reader.ReadLine();if(line==null)continue;
-      try{var result=Handle(Json().Deserialize<Dictionary<string,object>>(line));writer.WriteLine(Json().Serialize(Obj("ok",true,"data",result)));}
-      catch(Exception e){writer.WriteLine(Json().Serialize(Obj("ok",false,"error",e.Message)));}
-     }
-    }
-   }catch(Exception e){File.AppendAllText(Path.Combine(stateDir,"host-errors.log"),e.ToString()+Environment.NewLine);Thread.Sleep(1000);}
+    var pipe=new NamedPipeServerStream(pipeName,PipeDirection.InOut,NamedPipeServerStream.MaxAllowedServerInstances,PipeTransmissionMode.Byte,PipeOptions.None,8192,8192,pipeSecurity);
+    pipe.WaitForConnection();
+    ThreadPool.QueueUserWorkItem(HandlePipeClient,pipe);
+   }catch(Exception e){lock(logGate)File.AppendAllText(Path.Combine(stateDir,"host-errors.log"),e.ToString()+Environment.NewLine);Thread.Sleep(500);}
   }
  }
 }

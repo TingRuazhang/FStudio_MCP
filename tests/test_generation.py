@@ -111,7 +111,7 @@ class GenerationTests(unittest.TestCase):
             serve(service)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(replies[0]['result']['serverInfo']['version'], API_VERSION)
-        self.assertEqual(API_VERSION, '0.5.0')
+        self.assertEqual(API_VERSION, '1.0.0-rc')
         # 工具会持续扩充；核对实际注册名称及唯一性，避免把旧版本数量误当成协议契约。
         listed = [item['name'] for item in replies[1]['result']['tools']]
         self.assertEqual(set(listed), set(BY_NAME))

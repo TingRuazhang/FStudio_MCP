@@ -22,12 +22,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 from visible_host import VisibleHost
 from isolated_build_manager import IsolatedBuildManager
-from canvas_spec import expand_widgets
+from canvas_spec import expand_widgets, normalize_tool_name
 from build_snapshot import input_manifest
 
 HERE = Path(__file__).resolve().parent
 # MCP 初始化返回的 API 版本与本轮原生宿主保持一致；不据此假定当前进程已经加载匹配 DLL。
-API_VERSION = '0.5.0'
+API_VERSION = '1.0.0-rc'
 NAMESPACE = '{http://schemas.flexem.com/fs/model/1}'
 SUPPORTED_PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 DEFAULT_BIN = Path(r'C:\Program Files (x86)\Flexem\FStudio 3.x\Bin')
@@ -44,6 +44,7 @@ BUILD_ID = {'type': 'string', 'pattern': '^[0-9a-fA-F]{32}$'}
 PAGE_UUID = {'type': 'string', 'pattern': '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'}
 PAGE_NAME = {'type': 'string', 'minLength': 1, 'maxLength': 512, 'pattern': r'^(?=.*\S)[^\x00-\x1f\x7f-\x9f]+$'}
 PAGE_DIMENSION = {'type': 'integer', 'minimum': 1, 'maximum': 2147483647}
+WAIT_SECONDS = {'type': 'number', 'minimum': 0, 'maximum': 30}
 TRANSMISSION_ARGS = {key: {'type': 'integer', 'minimum': 1 if key in ('count', 'cycle') else 0, 'maximum': 2147483647 if key in ('count', 'cycle') else 4294967295} for key in ('trigger_address', 'source_address', 'target_address', 'count', 'cycle')}
 TRANSMISSION_REQUIRED = list(TRANSMISSION_ARGS)
 TRANSMISSION_ARGS.update(data_type={'type': 'string', 'enum': ['Word', 'Bit']}, direction={'type': 'string', 'enum': ['OneWay', 'TwoWay']}, conflict_priority={'type': 'string', 'enum': ['SourceAddress', 'TargetAddress']}, direction_control_address={'type': 'integer', 'minimum': 0, 'maximum': 4294967295})
@@ -74,88 +75,89 @@ def tool(name, description, input_schema, readonly=True):
 
 
 TOOLS = [
-    tool('fstudio_trend_bind_sampling', 'Bind an unconfigured trend chart model on the active page or its draft to an existing serial sampling group. Requires TrendChartNormalInfo.PauseAddress to be configured first using address_configure_local. Creates enabled curve configurations with constant 0..100 scales, selects the first channel for the Y axis, and sets Immediate display. The saved two-channel sample compiles with Direction=LeftToRight; this installed compiler rejects RightToLeft. Runtime sampling is unverified. build_start compiles a saved snapshot copy in an owned private-desktop process and archives outputs separately without overwriting the editor project. Rejects missing groups and existing curve configuration instead of overwriting it. Save to persist; no runtime, settings dialog or mouse interaction.', schema({'ref':STR,'sample_id':PAGE_UUID},['ref','sample_id']),False),
-    tool('fstudio_disk_bind_sampling', 'Bind an unconfigured disk curve on the active page or its draft to an existing serial sampling group. Configure NormalInfo.PauseAddress first. Creates enabled channel configurations with constant 0..100 ranges. Rejects missing groups and existing configuration; no settings dialog, mouse interaction or runtime IO.', schema({'ref':STR,'sample_id':PAGE_UUID},['ref','sample_id']),False),
-    tool('fstudio_sampling_add', 'Create a project sampling group for 1..16 consecutive local UInt16 word channels with a constant cycle_ms period. Duplicate names and address overflow are rejected. History storage is disabled; all-page cyclic sampling configuration only. Returns sample_id for trend chart SamplingChannel.SampleId. Saves the native sampling configuration immediately. This project configuration has no page undo transaction; no dialog or hardware IO is executed.', schema({'name': PAGE_NAME, 'address': {'type':'integer','minimum':0,'maximum':4294967295}, 'channels': {'type':'integer','minimum':1,'maximum':16}, 'cycle_ms': {'type':'integer','minimum':1,'maximum':4294967295}}, ['name','address','channels','cycle_ms']), False),
-    tool('fstudio_page_transmission_remove', 'Remove a transmission by its current model handle from the active Basic page. Rejects another page, wrong model type or already removed entry. Preserves other row identities and order, with one native undo transaction. Save to persist. No dialog or hardware operation.', schema({'ref': STR}, ['ref']), False),
-    tool('fstudio_page_transmission_add', 'Add a page-level local Word or Bit transmission with constant count and a local bit OffToOn trigger. Defaults to Word/OneWay. TwoWay supports conflict_priority (SourceAddress default or TargetAddress) OR direction_control_address, never both; these options require TwoWay. Optional before_bit/after_bit notices take {address,value:boolean}; before_word/after_word take {address,value:UInt16}. Omitted notices and macros stay disabled. Requires non-overlapping source and target ranges. cycle uses 100 ms ticks, 10=1 second; stops when the page closes. One native undo transaction; save to persist. No settings dialog, graphical tool, macro or hardware operation is executed.', schema(TRANSMISSION_ARGS, TRANSMISSION_REQUIRED), False),
-    tool('fstudio_health', 'Check the local FStudio DLL bridge and version. No FStudio UI or hardware connection.', schema()),
-    tool('fstudio_list_models', 'List locally installed HMI model templates and their default canvas dimensions.', schema()),
-    tool('fstudio_create_project', 'Create a new project from an installed model template. Refuses existing destinations. Returns initial page and local device ID.', schema({'name': KEY, 'model': KEY}, ['name', 'model']), False),
-    tool('fstudio_list_pages', 'List application pages through native DLL deserialization; official system pages are excluded.', schema(PROJECT, ['project'])),
-    tool('fstudio_read_page', 'Read a page and component text, bounds and addresses through FStudio DLLs.', schema(PAGE, ['project', 'page_id'])),
-    tool('fstudio_add_page', 'Create a blank application page matching project dimensions, with a new ID and UUID.', schema(dict(PROJECT, name=KEY), ['project', 'name']), False),
-    tool('fstudio_upsert_widgets', 'Batch-create or replace named text, rectangle and UInt16 numeric-display widgets. Stable names preserve UUID/z-order; this replaces the named widget specification. Numeric addresses default to local LW; existing Modbus devices may use register_id 65540 and 1-based addresses. Native save and reread verification, atomic commit and backup. Does not configure a PLC or compile.', schema(dict(PAGE, widgets={'type': 'array', 'items': WIDGET, 'minItems': 1, 'maxItems': 500}), ['project', 'page_id', 'widgets']), False),
-    tool('fstudio_validate_project', 'Native-deserialize application pages and check duplicate IDs, widget UUIDs, bounds and device references. This is structural validation, not FStudio compilation, simulation or hardware verification.', schema(PROJECT, ['project'])),
+    tool('fstudio_session_overview', '一次汇总工作区工程列表、宿主健康/版本/特性、当前打开工程、页面摘要、活动页控件数及本地/Modbus RTU设备信息。开始任务或排查连接时优先调用。', schema()),
+    tool('fstudio_drawing_tools', '列出可用的原生绘图工具（支持短名如 StaticTextTool）、公开标量 tool_properties（含枚举值）及当前版本编译验证状态。支持 query 关键字过滤。', schema({'query': {'type': 'string', 'maxLength': 128}})),
+    tool('fstudio_trend_bind_sampling', '将未配置的趋势图绑定到已有连续采样组（须先用 address_configure_local 配置 PauseAddress）。创建 0..100 启用曲线并设 Immediate；不覆盖已有曲线。需保存持久化。', schema({'ref':STR,'sample_id':PAGE_UUID},['ref','sample_id']),False),
+    tool('fstudio_disk_bind_sampling', '将未配置的圆盘曲线绑定到已有连续采样组（须先配置 NormalInfo.PauseAddress）。不覆盖已有配置；需保存持久化。', schema({'ref':STR,'sample_id':PAGE_UUID},['ref','sample_id']),False),
+    tool('fstudio_sampling_add', '创建 1..16 个连续本地 UInt16 通道的周期采样组（不存历史），立即保存配置并返回 sample_id。拒绝重名与地址溢出。', schema({'name': PAGE_NAME, 'address': {'type':'integer','minimum':0,'maximum':4294967295}, 'channels': {'type':'integer','minimum':1,'maximum':16}, 'cycle_ms': {'type':'integer','minimum':1,'maximum':4294967295}}, ['name','address','channels','cycle_ms']), False),
+    tool('fstudio_page_transmission_remove', '按当前句柄从活动 Basic 页删除一条数据传输（单撤销事务，保留其余行顺序）。需保存持久化。', schema({'ref': STR}, ['ref']), False),
+    tool('fstudio_page_transmission_add', '向活动 Basic 页添加本地 Word/Bit 数据传输（常量长度、本地位 OffToOn 触发、cycle 单位 100ms，关页停止）。TwoWay 支持 conflict_priority 或 direction_control_address（二选一），可选前后位/字通知。需保存持久化。', schema(TRANSMISSION_ARGS, TRANSMISSION_REQUIRED), False),
+    tool('fstudio_health', '检查离线 FStudio DLL 桥接进程状态、版本与工作区路径。不启动 FStudio 界面。', schema()),
+    tool('fstudio_list_models', '列出本机已安装的 HMI 型号模板及其默认画布宽高。', schema()),
+    tool('fstudio_create_project', '离线从型号模板创建新工程（不覆盖已有目录），返回初始页与本地设备 ID。', schema({'name': KEY, 'model': KEY}, ['name', 'model']), False),
+    tool('fstudio_list_pages', '通过离线 DLL 反序列化列出工程的业务页面（不含系统页）。', schema(PROJECT, ['project'])),
+    tool('fstudio_read_page', '通过离线 DLL 读取指定页面的控件文本、边界与地址。', schema(PAGE, ['project', 'page_id'])),
+    tool('fstudio_add_page', '离线新建空白业务页，沿用工程分辨率并分配新 ID/UUID。', schema(dict(PROJECT, name=KEY), ['project', 'name']), False),
+    tool('fstudio_upsert_widgets', '离线批量创建或按名替换 text/rectangle/numeric_display 控件（保留稳定 UUID/z-order，带原子备份与回读校验）。', schema(dict(PAGE, widgets={'type': 'array', 'items': WIDGET, 'minItems': 1, 'maxItems': 500}), ['project', 'page_id', 'widgets']), False),
+    tool('fstudio_validate_project', '离线反序列化业务页，检查重复 ID/UUID、越界与无效设备引用（结构校验，不替代编译或模拟）。', schema(PROJECT, ['project'])),
 ]
 TOOLS += [
-    tool('fstudio_page_timer_remove','Remove a timer from the active Basic page TimerList by its current model handle. Rejects handles from another page or timers no longer present; does not identify a timer by a potentially shifted index. One native undo transaction; save to persist. No dialog or runtime action is executed.',schema({'ref':STR},['ref']),False),
-    tool('fstudio_catalog', 'Discover installed native DTOs and enums by type-name query. Metadata discovery does not mean the feature has been behavior-tested.', schema({'query': {'type':'string'}, 'offset': {'type':'integer','minimum':0}, 'limit': {'type':'integer','minimum':1,'maximum':300}})),
-    tool('fstudio_type_schema', 'Get native serialized property names, types, ordering and enum values. Use full type from catalog.', schema({'type':STR}, ['type'])),
-    tool('fstudio_list_documents', 'List project XML/configuration files with native DTO support status. Includes system pages and configuration, excludes backups.', schema(PROJECT,['project'])),
-    tool('fstudio_read_document', 'Read complete project XML with SHA-256 and native deserialization check. Relative file must come from list_documents.', schema(dict(PROJECT,file=STR),['project','file'])),
-    tool('fstudio_patch_document', 'Atomically set existing XML leaf values by unambiguous path with optional 1-based sibling indexes, e.g. Graphicses/StaticTextInfo[1]/GraphicsName. Requires current SHA-256. Native save/reread and exact edited-value check; backup included. Supports existing native widgets/settings beyond convenience tools. Structural checks do not mean compile/simulation success.', schema(dict(PROJECT,file=STR,expected_sha256={'type':'string','pattern':'^[0-9a-f]{64}$'},changes={'type':'array','minItems':1,'maxItems':500,'items':schema({'path':STR,'value':{'type':'string','maxLength':65536}},['path','value'])}),['project','file','expected_sha256','changes']),False),
-    tool('fstudio_capabilities', 'List installed UI command declarations and implemented MCP coverage, distinguishing metadata from callable features.', schema()),
-    tool('fstudio_clone_widget', 'Clone a native widget from an existing page in the same project (including system/template pages). Preserves its configuration/references, assigns new UUID/name/component ID/z-order. Nested groups rejected. Use read_document and patch_document to edit all existing properties after cloning. Review preserved actions and addresses before runtime use.', schema(dict(PAGE,source_file=STR,widget_id={'type':'string','pattern':'^[0-9a-fA-F-]{36}$'},name=KEY),['project','page_id','source_file','widget_id','name']),False),
+    tool('fstudio_page_timer_remove', '按句柄从活动 Basic 页删除一个定时任务（单撤销事务）。需保存持久化。', schema({'ref':STR},['ref']), False),
+    tool('fstudio_catalog', '按类型名关键字检索已安装原生 DTO 与枚举元数据（用于查文件结构，不代表运行已验证）。', schema({'query': {'type':'string'}, 'offset': {'type':'integer','minimum':0}, 'limit': {'type':'integer','minimum':1,'maximum':300}})),
+    tool('fstudio_type_schema', '查询原生 DTO 类型的序列化字段名、类型、顺序与枚举值（传入 catalog 返回的完整类型名）。', schema({'type':STR}, ['type'])),
+    tool('fstudio_list_documents', '列出工程内 XML/配置文件（含系统页与配置，排除备份）及原生 DTO 反序列化支持状态。', schema(PROJECT,['project'])),
+    tool('fstudio_read_document', '读取工程内单个 XML 文档全文、SHA-256 及原生反序列化校验结果。', schema(dict(PROJECT,file=STR),['project','file'])),
+    tool('fstudio_patch_document', '按明确叶子路径（支持 1 基兄弟索引如 Graphicses/StaticTextInfo[1]/GraphicsName）原子修改工程 XML，需传当前 expected_sha256，自动备份并做原生序列化回读校验。', schema(dict(PROJECT,file=STR,expected_sha256={'type':'string','pattern':'^[0-9a-f]{64}$'},changes={'type':'array','minItems':1,'maxItems':500,'items':schema({'path':STR,'value':{'type':'string','maxLength':65536}},['path','value'])}),['project','file','expected_sha256','changes']), False),
+    tool('fstudio_capabilities', '列出本 MCP 工具覆盖范围、验证基线及 FStudio UI 命令声明清单。', schema()),
+    tool('fstudio_clone_widget', '从同工程任意页面（含系统/模板页）克隆单个非组控件到目标页，自动分配新 UUID/名称/编号并备份。', schema(dict(PAGE,source_file=STR,widget_id={'type':'string','pattern':'^[0-9a-fA-F-]{36}$'},name=KEY),['project','page_id','source_file','widget_id','name']), False),
 ]
 TOOLS += [
-    tool('fstudio_visible_state','Read the live FStudio project and background host state. The compatibility name does not imply a visible execution-log window.',schema()),
-    tool('fstudio_visible_commands','Discover native command metadata currently loaded inside FStudio. Native command dispatch is disabled with BACKGROUND_ONLY; this inventory does not expose callable background features.',schema({'query':{'type':'string'}})),
-    tool('fstudio_visible_open_project','Open a workspace project through the background FStudio host. Native project upgrade/error dialogs can still occur. Returns asynchronous job ID; inspect visible_job until terminal.',schema(PROJECT,['project']),False),
-    tool('fstudio_visible_run_command','Disabled compatibility endpoint. Always returns BACKGROUND_ONLY without constructing or dispatching native commands. Use dedicated background build/page/canvas/model APIs; command discovery does not imply executable command access.',schema({'command':STR},['command'])),
-    tool('fstudio_visible_save','Save the active workspace project through background native services. Returns asynchronous job ID; no execution-log window is required.',schema(),False),
-    tool('fstudio_visible_job','Read status/result/error of an existing background host job. Poll the same ID; do not restart after a nonterminal observation.',schema({'job_id':STR},['job_id'])),
-    tool('fstudio_visible_start','Start FStudio with the local background host add-in, or reuse a verified running endpoint. The editor canvas can remain visible for drawing; no execution-log window is required. No administrator installation required.',schema(),False),
-    tool('fstudio_visible_create_project','Create a new project through native HMIProjectCreator in the background host and open it in the editor. Uses the installed model template and refuses existing destinations. Returns asynchronous job ID.',schema({'name':KEY,'model':KEY},['name','model']),False),
-    tool('fstudio_visible_output','Read native FStudio output categories including compiler messages.',schema()),
-    tool('fstudio_visible_close_project','Close the active workspace project through background native services. While any open view is dirty the host refuses before calling native close, because the native save-changes dialog cannot be answered in background mode and the close job then never returns. Save first, or set discard_unsaved=true to skip the native window check and drop unsaved canvas changes.',schema({'discard_unsaved':{'type':'boolean'}}),False),
-    tool('fstudio_model_inspect','Inspect native object properties and exact callable method signatures using a $ref from visible_state/model_get. Handles expire when the project is reopened.',schema({'ref':STR},['ref'])),
-    tool('fstudio_model_get','读取一个公开模型属性、集合项或最多100项的集合页。member支持Position.Width等点路径；复杂值返回本会话$ref。省略member可读取句柄本身的集合；多个已知属性优先model_get_many。',schema({'ref':STR,'member':STR,'index':{'type':'integer','minimum':0},'offset':{'type':'integer','minimum':0}},['ref'])),
-    tool('fstudio_model_set','后台修改一个允许写入的公开模型属性，member支持点路径。value为标量或兼容$ref；逐层拒绝UI对象与交互目标。关联修改优先model_set_many；保存工程后持久化，检查任务终态。',schema({'ref':STR,'member':STR,'value':{}},['ref','member','value']),False),
-    tool('fstudio_model_call','Call a permitted inspected public native model method in the background. Use exact signature for overloads, arguments as scalars or {$ref:...}. UI-object and interactive methods are blocked by the host. Returns asynchronous job ID; generic access does not make all native methods callable or verified.',schema({'ref':STR,'method':STR,'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['ref','method']),False),
-    tool('fstudio_model_create','Call a native model CreateAsChild/Create/CreateNew factory on a loaded Flexem.Studio type. Returns a handle via a job; add the model to the appropriate native collection/service afterward.',schema({'type':STR,'method':{'type':'string','enum':['CreateAsChild','Create','CreateNew']},'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['type','method']),False),
-    tool('fstudio_model_set_many','Set 1 to 100 permitted native properties as one background batch. Obtain scoped handles from canvas_state or canvas_prepare; all targets must belong to the same page or draft, with no duplicate property. The host prevalidates properties and conversions. Attached pages use one native undo transaction; uncommitted drafts restore prior values on failure. Returns a host job with results (ref/member/value), native_undo_transaction and persistence; rollback failures are reported. Update position, size and related properties together without stepwise movement or property dialogs.',schema({'changes':{'type':'array','minItems':1,'maxItems':100,'items':schema({'ref':STR,'member':STR,'value':{}},['ref','member','value'])}},['changes']),False),
+    tool('fstudio_visible_state', '读取实时 FStudio 宿主、当前工程、HMI 模型与窗口句柄状态。', schema()),
+    tool('fstudio_visible_commands', '检索宿主内已加载的原生命令元数据（仅只读发现，不可直接执行）。', schema({'query':{'type':'string'}})),
+    tool('fstudio_visible_open_project', '在后台 FStudio 宿主中打开工作区工程。超长路径(>90字符)会提前拒绝。', schema(PROJECT,['project']), False),
+    tool('fstudio_visible_run_command', '已禁用的兼容入口，始终返回 BACKGROUND_ONLY；请使用专用画布/模型/编译工具。', schema({'command':STR},['command'])),
+    tool('fstudio_visible_save', '后台保存当前打开的工程。', schema(), False),
+    tool('fstudio_visible_job', '查询已有后台任务 job_id 的状态/结果/错误。可传 wait_seconds(0..30) 在服务端等待至终态，减少轮询次数。', schema({'job_id':STR,'wait_seconds':WAIT_SECONDS},['job_id'])),
+    tool('fstudio_visible_start', '启动带本地宿主插件的 FStudio 或复用已运行实例。建议传 wait_seconds(如 15) 等宿主就绪后一次返回。', schema({'wait_seconds':WAIT_SECONDS}), False),
+    tool('fstudio_visible_create_project', '通过原生 HMIProjectCreator 创建新工程并打开（拒绝已有目录及超长路径）。', schema({'name':KEY,'model':KEY},['name','model']), False),
+    tool('fstudio_visible_output', '读取 FStudio 原生输出栏分类文本（含编译器消息）。', schema()),
+    tool('fstudio_visible_close_project', '关闭当前工程。有未保存修改时默认拒绝，先保存或显式传 discard_unsaved=true 放弃修改。', schema({'discard_unsaved':{'type':'boolean'}}), False),
+    tool('fstudio_model_inspect', '检查对象句柄 $ref 的公开属性（含枚举值）及可调用方法签名。重开工程后句柄失效。', schema({'ref':STR},['ref'])),
+    tool('fstudio_model_get', '读取单个属性、集合项或集合页（最多 100 项），member 支持 Position.Width 点路径。批量读优先 model_get_many。', schema({'ref':STR,'member':STR,'index':{'type':'integer','minimum':0},'offset':{'type':'integer','minimum':0}},['ref'])),
+    tool('fstudio_model_set', '修改单个公开模型属性（支持点路径），value 为标量或兼容 $ref。多项修改优先 model_set_many。需保存持久化。', schema({'ref':STR,'member':STR,'value':{}},['ref','member','value']), False),
+    tool('fstudio_model_call', '调用模型公开方法（重载时传 inspect 得到的 signature，拒绝 UI/弹窗方法）。', schema({'ref':STR,'method':STR,'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['ref','method']), False),
+    tool('fstudio_model_create', '调用原生 Flexem.Studio 类型的静态工厂 CreateAsChild/Create/CreateNew，返回对象句柄。', schema({'type':STR,'method':{'type':'string','enum':['CreateAsChild','Create','CreateNew']},'signature':{'type':'string'},'arguments':{'type':'array','items':{},'maxItems':50}},['type','method']), False),
+    tool('fstudio_model_set_many', '一次批量修改同页或同草稿的 1..100 个点路径属性（单原生撤销事务，全量预检，失败回滚）。需保存持久化。', schema({'changes':{'type':'array','minItems':1,'maxItems':100,'items':schema({'ref':STR,'member':STR,'value':{}},['ref','member','value'])}},['changes']), False),
 ]
 TOOLS += [
-    tool('fstudio_canvas_prepare','Prepare an initialized native drawing draft in the background without adding it to the canvas or opening the component property dialog. tool is the full native Flexem.Studio.GraphicsDesigner.Tools.*Tool type name; optional tool_properties sets public drawing-tool properties. Returns an asynchronous job whose result contains draft_id, model and view_model handles. Edit the initialized model with model_get/model_set, then canvas_commit or canvas_discard.',schema({'tool':STR,'tool_properties':{'type':'object','additionalProperties':{}}},['tool']),False),
-    tool('fstudio_canvas_commit','Insert a prepared drawing draft at the specified canvas bounds through the native designer in the background. Only the resulting canvas update is visible; no mouse-drag animation or component-property dialog is part of this workflow. Returns an asynchronous job with the bound component and canvas state. Requires the original draft_id; this operation is not an upsert.',schema({'draft_id':STR,'name':KEY,'x':NUM,'y':NUM,'width':{'type':'number','minimum':1,'maximum':16384},'height':{'type':'number','minimum':1,'maximum':16384}},['draft_id','name','x','y','width','height']),False),
-    tool('fstudio_canvas_discard','Discard an uncommitted native drawing draft in the background. Returns asynchronous job ID. Does not delete a component already committed to the canvas.',schema({'draft_id':STR},['draft_id']),False),
-    tool('fstudio_canvas_graphic_remove','Remove one committed graphic from the active page canvas in the background by its model handle, inside a native undo group. The handle must be an element of the current page Graphicses collection; reopen the page after a reload. Nothing is deleted from disk until a save. Returns the removed graphic type, comment, index and remaining count.',schema({'ref':STR},['ref']),False),
-    tool('fstudio_canvas_state','Read the current native drawing canvas and prepared-draft state through the background host.',schema()),
-    tool('fstudio_canvas_show','Show the existing workspace canvas window without activating it, opening settings, or generating mouse input. Restores a minimized canvas so native drawing updates can be observed. Does not bring an already visible window above other applications. Returns a host job and observed visibility/focus state.',schema(),False),
-    tool('fstudio_address_configure_local','Configure a direct AddressInfo or AddressData from the active canvas or its draft using the current project native local-device bit/word register factory. Preserves the address data type; changes device, register and main index in one native undo transaction on an attached page. Rejects label/index/station-reference/offset/tag-reference addresses. Returns the actual device/register/index; does not read or write hardware.',schema({'ref':STR,'address':{'type':'integer','minimum':0,'maximum':4294967295}},['ref','address']),False),
-    # Modbus RTU 地址绑定：设备与寄存器由原生宿主核实，只改模型，不发起现场通信。
-    tool('fstudio_address_configure_modbus_rtu','将当前页或其草稿中的直接 AddressInfo/AddressData 绑定到本工程已启用的 Modbus RTU 主站端口（PLCID4）。station为固定从站1..247，address为4X一基字地址1..65536；Bit地址必须提供bit0..15，Word地址不提供bit。保留现有数据类型，拒绝标签、变量站号、索引与偏移等高级地址。在一个原生撤销事务内设置设备、站号与4X身份；不保存工程、不读写硬件。',schema({'ref':STR,'device_id':PAGE_UUID,'station':{'type':'integer','minimum':1,'maximum':247},'address':{'type':'integer','minimum':1,'maximum':65536},'bit':{'type':'integer','minimum':0,'maximum':15}},['ref','device_id','station','address']),False),
-    # 倍率和偏移是业务数值，必须允许负数，不复用仅适用于画布坐标的 NUM 范围。
-    tool('fstudio_numeric_configure_zoom','以原生完整DTO设置当前页或草稿NumericCharInfo的Zoom倍率及偏移，明确decimal_scaling布尔值，并开启两个独立数值运算开关。gain和offset可正可负，宿主拒绝非有限数。推荐倍率参数gain=0.1、offset=0按需求验证；保留DecimalValue及读地址数据类型。接口不推断显示小数位是否自行缩放，组合效果必须离线验证。只改模型，不保存、不读写硬件。',schema({'ref':STR,'gain':{'type':'number'},'offset':{'type':'number'},'decimal_scaling':{'type':'boolean'}},['ref','gain','offset','decimal_scaling']),False),
-    tool('fstudio_numeric_configure_limits','在选择DataType之后，以完整原生DTO初始化NumericCharInfo的MinLimit/MaxLimit常量，并关闭四个OverflowValue/Blink标志。参数use_limit必须true；原生false会在构造和保存时丢弃两个子对象。支持NormalData及旧NumericSetingData路径并去重别名。只改当前页或草稿模型，不改地址/倍率、不保存、不读写硬件。',schema({'ref':STR,'min':{'type':'number','minimum':-32768,'maximum':65535},'max':{'type':'number','minimum':-32768,'maximum':65535},'use_limit':{'type':'boolean','enum':[True]}},['ref','min','max','use_limit']),False),
-    tool('fstudio_import_image','Import a local PNG/JPG/GIF/BMP file into a StaticPictureInfo on the active canvas or its draft by setting its NormalInfo.ImageData bytes (base64 over the local pipe) and ImageImportPath. The file is validated (existence, size limit 8 MiB, image magic), copied into the project HMI/Lib/ImportImage directory and rejected when the control already imports a file; the write uses the same native undo transaction path as model_set. The native serializer drops PictureOrigin for fresh imports, so compilation keeps reporting "请从文件或者图库导入图片。"; set repair_origin=true to also save, close the project, insert <PictureOrigin>File</PictureOrigin> after the ImageImportPath element in the affected page XML, and reopen the project in one call. Save afterwards to persist. No file dialog is opened; runtime rendering is not verified.',schema({'ref':STR,'file':STR,'repair_origin':{'type':'boolean','default':False}},['ref','file']),False),
-    tool('fstudio_add_language','Add a project UI language through the native LanguageConfigurationService.AddItem with a standard .NET culture name (e.g. ja-JP), reusing the font of the first existing language configuration. Rejects duplicate cultures. Save the project to persist; the language appears in LanguageConfigInfo.cfg with its LCID and survives close/reopen. No settings dialog is opened; translation workflows are not part of this call.',schema({'culture':STR},['culture']),False),
-    tool('fstudio_add_user_level','Add a project user level through the native UserLevelInfos.AddUserLevelInfo factory (level 1..255) with optional password and description; duplicate levels are rejected. The native configuration is saved to HMI/System/UserLevelConfigInfo.cfg immediately and verified by count; survives close/reopen. No settings dialog is opened; control authorization and runtime login behavior are not part of this call.',schema({'level':{'type':'integer','minimum':1,'maximum':255},'password':{'type':'string','maxLength':64},'description':{'type':'string','maxLength':128}},['level']),False),
-    tool('fstudio_add_plan_task','Add a plan/schedule task through the native PlanTaskInfos collection (AddNew + Add) with a description, optional enable flag and start days, then save the native plan-task configuration file immediately. Returns the task count after insertion. Duplicate descriptions are not checked; each call adds one task. No settings dialog is opened; start/end time windows and execute actions are not configured by this call.',schema({'description':STR,'enable':{'type':'boolean'},'days':{'type':'integer','minimum':0,'maximum':255},'start_address':{'type':'integer','minimum':0,'maximum':4294967295},'enable_address':{'type':'integer','minimum':0,'maximum':4294967295}},['description']),False),
-    tool('fstudio_add_user_permission','Add a user account through the native UserPermissionInfos.AddNew (auto-inserted) with name, optional password, logout time and full-permission flag; duplicate names are rejected. Saves the native user-permission configuration file immediately. No settings dialog is opened; per-control authorization and runtime login behavior are not part of this call.',schema({'name':STR,'password':{'type':'string','maxLength':64},'logout_time':{'type':'integer','minimum':0,'maximum':65535},'full_permission':{'type':'boolean'},'permission_text':{'type':'string','maxLength':128}},['name']),False),
-    tool('fstudio_set_home_window','Set the project home (startup) page by page UUID from pages_list, optionally also setting the init window to the same page, then save the native global configuration file immediately. No settings dialog is opened.',schema({'uuid':PAGE_UUID,'init_window':{'type':'boolean'}},['uuid']),False),
-    tool('fstudio_add_plc_control','Add a PLC control command through the native PLCControlInfos.AddNew (auto-inserted) with a control_type (SwitchBasicWindow, ReportCurWindowID, BGLightControl, ProcessMacro, SoundControl, PrintScreen, ForceBuzzer, CaptureScreen), optional index and effective window UUID; duplicate control types are rejected. Saves the native PLC-control configuration file immediately. No settings dialog is opened; trigger addresses and per-type detail settings are not configured by this call.',schema({'control_type':{'type':'string','enum':['SwitchBasicWindow','ReportCurWindowID','BGLightControl','ProcessMacro','SoundControl','PrintScreen','ForceBuzzer','CaptureScreen']},'index':{'type':'integer','minimum':0,'maximum':255},'effective_window':PAGE_UUID,'trigger_address':{'type':'integer','minimum':0,'maximum':4294967295}},['control_type']),False),
-    tool('fstudio_add_monitor_register','Add a monitoring register through the native MonitoringRegisters.AddNew (auto-inserted) with alias, optional id and a local word address (default 7100). Saves the native monitoring-register configuration file immediately. No settings dialog is opened.',schema({'alias':STR,'id':{'type':'integer','minimum':0,'maximum':2147483647},'address':{'type':'integer','minimum':0,'maximum':4294967295}},['alias']),False),
-    tool('fstudio_set_extended_setting','Set supported extended properties through the native ExtendedPropertyInfo and save the configuration file immediately: audit_trail (bool, IsEnableAuditTrail), record_login_success (bool), record_login_failed (bool), jpeg_quality (integer 1..100). At least one setting is required. No settings dialog is opened.',schema({'audit_trail':{'type':'boolean'},'record_login_success':{'type':'boolean'},'record_login_failed':{'type':'boolean'},'jpeg_quality':{'type':'integer','minimum':1,'maximum':100}},[]),False),
-    tool('fstudio_set_global_setting','Set supported project global settings through the native GlobalConfigInfo and save the configuration file immediately: show_network_icon (bool), backlit_enabled (bool), backlit_time (integer minutes), backlit_ratio (integer). At least one setting is required. No settings dialog is opened.',schema({'show_network_icon':{'type':'boolean'},'backlit_enabled':{'type':'boolean'},'backlit_time':{'type':'integer','minimum':0,'maximum':65535},'backlit_ratio':{'type':'integer','minimum':0,'maximum':100}},[]),False),
-    tool('fstudio_sampling_list','List project data-sampling groups through the native DataSampleConfigInfo collection: sample_id (Guid), name and cycle in milliseconds. Read-only; no dialog or hardware IO.',schema(),False),
-    tool('fstudio_sampling_remove','Remove a sampling group by sample_id from the native DataSampleConfigInfo collection and save the configuration file immediately. Sampling groups referenced by trend/disk curves become dangling; remove those controls first. No dialog or hardware IO.',schema({'sample_id':PAGE_UUID},['sample_id']),False),
-    tool('fstudio_sampling_update','Update a sampling group name and/or cycle (ms) by sample_id through the native PropertyInfo and save the configuration file immediately. Addresses and channels are not changed by this call; no dialog or hardware IO.',schema({'sample_id':PAGE_UUID,'name':PAGE_NAME,'cycle_ms':{'type':'integer','minimum':1,'maximum':4294967295}},['sample_id']),False),
+    tool('fstudio_canvas_prepare', '在后台准备单个控件草稿（不弹窗、不上画布），tool 支持短名如 StaticTextTool。用 model_set 编辑后调 canvas_commit 或 canvas_discard。常见控件优先用 canvas_create_many。', schema({'tool':STR,'tool_properties':{'type':'object','additionalProperties':{}}},['tool']), False),
+    tool('fstudio_canvas_commit', '将准备好的 draft_id 按指定坐标尺寸插入当前页（非 upsert）。', schema({'draft_id':STR,'name':KEY,'x':NUM,'y':NUM,'width':{'type':'number','minimum':1,'maximum':16384},'height':{'type':'number','minimum':1,'maximum':16384}},['draft_id','name','x','y','width','height']), False),
+    tool('fstudio_canvas_discard', '丢弃未提交的草稿 draft_id（不删除已提交控件）。', schema({'draft_id':STR},['draft_id']), False),
+    tool('fstudio_canvas_graphic_remove', '按句柄删除当前页上的单个已提交控件（单撤销事务）。批量删除优先 canvas_remove_many。需保存持久化。', schema({'ref':STR},['ref']), False),
+    tool('fstudio_canvas_remove_many', '在一个原生撤销事务中批量删除当前页 1..100 个已提交控件（全量校验归属、失败整体回滚）。可选 page_uuid 防误删。需保存持久化。', schema({'refs':{'type':'array','minItems':1,'maxItems':100,'items':STR},'page_uuid':PAGE_UUID},['refs']), False),
+    tool('fstudio_canvas_state', '读取当前活动画布页面、控件集合句柄、脏标记及未提交草稿列表。', schema()),
+    tool('fstudio_canvas_show', '在不抢占焦点的情况下显示或恢复最小化的 FStudio 画布窗口。', schema(), False),
+    tool('fstudio_address_configure_local', '将直接 AddressInfo/AddressData 绑定到本地设备位/字寄存器（保留数据类型、清理残留字内位标志、单撤销事务）。需保存持久化。', schema({'ref':STR,'address':{'type':'integer','minimum':0,'maximum':4294967295}},['ref','address']), False),
+    tool('fstudio_address_configure_modbus_rtu', '将直接地址绑定到本工程已启用的 Modbus RTU 主站端口(PLCID 4)：station 1..247，address 为 4X 1 基地址 1..65536；Bit 地址必传 bit 0..15，Word 不传 bit。需保存持久化。', schema({'ref':STR,'device_id':PAGE_UUID,'station':{'type':'integer','minimum':1,'maximum':247},'address':{'type':'integer','minimum':1,'maximum':65536},'bit':{'type':'integer','minimum':0,'maximum':15}},['ref','device_id','station','address']), False),
+    tool('fstudio_numeric_configure_zoom', '以完整原生 DTO 配置 NumericCharInfo 的 Zoom 倍率/偏移（gain/offset 支持正负有限数）及 decimal_scaling 布尔值，并启用两处运算开关。需保存并离线验证缩放效果。', schema({'ref':STR,'gain':{'type':'number'},'offset':{'type':'number'},'decimal_scaling':{'type':'boolean'}},['ref','gain','offset','decimal_scaling']), False),
+    tool('fstudio_numeric_configure_limits', '选定 DataType 后，以完整原生 DTO 初始化 NumericCharInfo 上下限常量（use_limit 须为 true 防止 3.0.15685.0 保存丢失子对象），关闭溢出替换与闪烁。需保存持久化。', schema({'ref':STR,'min':{'type':'number','minimum':-32768,'maximum':65535},'max':{'type':'number','minimum':-32768,'maximum':65535},'use_limit':{'type':'boolean','enum':[True]}},['ref','min','max','use_limit']), False),
+    tool('fstudio_import_image', '向空 StaticPictureInfo 导入本地 PNG/JPG/GIF/BMP（<=8 MiB），自动复制到 HMI/Lib/ImportImage。设 repair_origin=true 可自动保存、补写 <PictureOrigin>File</PictureOrigin> 并重开工程以通过原生编译。', schema({'ref':STR,'file':STR,'repair_origin':{'type':'boolean','default':False}},['ref','file']), False),
+    tool('fstudio_add_language', '添加工程 UI 语言（标准 .NET culture 如 ja-JP，复用首语言字体，拒绝重复）。需保存持久化。', schema({'culture':STR},['culture']), False),
+    tool('fstudio_add_user_level', '添加用户权限等级（1..255，可选密码与描述，拒绝重复），立即保存配置。', schema({'level':{'type':'integer','minimum':1,'maximum':255},'password':{'type':'string','maxLength':64},'description':{'type':'string','maxLength':128}},['level']), False),
+    tool('fstudio_add_plan_task', '添加计划任务（描述、可选启用/星期/位触发地址），立即保存配置。', schema({'description':STR,'enable':{'type':'boolean'},'days':{'type':'integer','minimum':0,'maximum':255},'start_address':{'type':'integer','minimum':0,'maximum':4294967295},'enable_address':{'type':'integer','minimum':0,'maximum':4294967295}},['description']), False),
+    tool('fstudio_add_user_permission', '添加用户账号（名称、可选密码/注销时间/权限），立即保存配置。', schema({'name':STR,'password':{'type':'string','maxLength':64},'logout_time':{'type':'integer','minimum':0,'maximum':65535},'full_permission':{'type':'boolean'},'permission_text':{'type':'string','maxLength':128}},['name']), False),
+    tool('fstudio_set_home_window', '按 pages_list 的页面 UUID 设置主页（可选同步设 init_window），立即保存全局配置。', schema({'uuid':PAGE_UUID,'init_window':{'type':'boolean'}},['uuid']), False),
+    tool('fstudio_add_plc_control', '添加 PLC 控制命令（拒绝同类重复），立即保存配置。', schema({'control_type':{'type':'string','enum':['SwitchBasicWindow','ReportCurWindowID','BGLightControl','ProcessMacro','SoundControl','PrintScreen','ForceBuzzer','CaptureScreen']},'index':{'type':'integer','minimum':0,'maximum':255},'effective_window':PAGE_UUID,'trigger_address':{'type':'integer','minimum':0,'maximum':4294967295}},['control_type']), False),
+    tool('fstudio_add_monitor_register', '添加监控寄存器（别名、可选 id 和本地字地址默认 7100），立即保存配置。', schema({'alias':STR,'id':{'type':'integer','minimum':0,'maximum':2147483647},'address':{'type':'integer','minimum':0,'maximum':4294967295}},['alias']), False),
+    tool('fstudio_set_extended_setting', '设置扩展属性（audit_trail/登录记录/jpeg_quality 1..100，至少一项），立即保存配置。', schema({'audit_trail':{'type':'boolean'},'record_login_success':{'type':'boolean'},'record_login_failed':{'type':'boolean'},'jpeg_quality':{'type':'integer','minimum':1,'maximum':100}},[]), False),
+    tool('fstudio_set_global_setting', '设置全局配置（网络图标、背光开关/时间/亮度，至少一项），立即保存配置。', schema({'show_network_icon':{'type':'boolean'},'backlit_enabled':{'type':'boolean'},'backlit_time':{'type':'integer','minimum':0,'maximum':65535},'backlit_ratio':{'type':'integer','minimum':0,'maximum':100}},[]), False),
+    tool('fstudio_sampling_list', '只读列出工程内所有数据采样组（sample_id、名称、周期 ms）。', schema(), True),
+    tool('fstudio_sampling_remove', '按 sample_id 删除采样组并立即保存（请先清理引用它的趋势/圆盘曲线）。', schema({'sample_id':PAGE_UUID},['sample_id']), False),
+    tool('fstudio_sampling_update', '按 sample_id 修改采样组名称和/或周期 ms 并立即保存。', schema({'sample_id':PAGE_UUID,'name':PAGE_NAME,'cycle_ms':{'type':'integer','minimum':1,'maximum':4294967295}},['sample_id']), False),
 ]
 TOOLS += [
-    tool('fstudio_build_start','Compile the saved active workspace project snapshot in an owned private-desktop process. Save first. Returns build_id directly; poll build_status. Canvas editing can continue; source_unchanged reports saved-file changes. Outputs are archived separately, not installed into the editor project. No desktop switching.',schema(),False),
-    tool('fstudio_build_status','Read a persistent isolated build by build_id. Includes compiler_success, native_result diagnostics, outputs directory and hashes, source_unchanged and cleanup_complete. Terminal states: completed, failed, cancelled, ui_required, cleanup_failed. completed alone does not prove compiler_success.',schema({'build_id':BUILD_ID},['build_id'])),
-    tool('fstudio_build_diagnostics','Read the current native error-report service and existing build output without creating or opening an output/error window. This is a snapshot of shared native state; entries are not automatically attributed to a particular build.',schema()),
-    tool('fstudio_canvas_configure_bit_switch','Initialize a SwitchInfo with an empty action list using a native KeyDown bit action. action is On, Off or Switch (toggle); address is an explicit local-device bit address. The native factory selects the local device and its first bit register; the response identifies both. Existing actions are preserved by rejecting nonempty lists. Works on a draft or a widget on the active canvas without opening settings; save to persist.',schema({'ref':STR,'action':{'type':'string','enum':['On','Off','Switch']},'address':{'type':'integer','minimum':0,'maximum':4294967295}},['ref','action','address']),False),
-    tool('fstudio_build_cancel','Request cancellation of an isolated build. Keep polling the same build_id until terminal and cleanup_complete. A completion racing with cancellation retains the actual native result. Finished tasks return their existing state.',schema({'build_id':BUILD_ID},['build_id']),False),
-    tool('fstudio_pages_list','List native pages of the active workspace project, including all page kinds, UUIDs, dimensions, file paths, opened and dirty states. The background page mutation/open APIs support only non-reserved Basic business pages.',schema()),
-    tool('fstudio_page_create','Create and save a native Basic business page in the active project without opening settings or automatically opening the new canvas. name is required; kind may only be Basic. Optional integer width/height default to native dimensions and must satisfy the installed model bounds. Returns an asynchronous job with page metadata.',schema({'name':PAGE_NAME,'kind':{'type':'string','enum':['Basic'],'default':'Basic'},'width':PAGE_DIMENSION,'height':PAGE_DIMENSION},['name']),False),
-    tool('fstudio_page_open','Open or activate a non-reserved Basic business page by UUID from pages_list. Uses the native page service with show_settings=false; no property window or mouse-drag input. Returns an asynchronous job with the opened page.',schema({'uuid':PAGE_UUID},['uuid']),False),
-    tool('fstudio_page_timer_add','Add a native timer task to the active Basic page TimerList, not a canvas TimerTool graphic. Uses a local bit OffToOn trigger and SetON/SetOFF/CycleSwitch action; stops when the page closes. cycle uses 100 ms ticks with high-speed timing disabled: 10=1 second (also returned as native_cycle_description). Returns timer handle, actual addresses and one native undo transaction. Save to persist. Does not open page settings or execute runtime actions.',schema({'trigger_address':{'type':'integer','minimum':0,'maximum':4294967295},'target_address':{'type':'integer','minimum':0,'maximum':4294967295},'cycle':{'type':'integer','minimum':1,'maximum':2147483647},'action':{'type':'string','enum':['SetON','SetOFF','CycleSwitch']}},['trigger_address','target_address','cycle','action']),False),
-    tool('fstudio_page_rename','Rename a non-reserved Basic page by UUID in the background. Open pages use a native undo transaction and require visible_save to persist; closed pages are backed up and saved immediately. Returns an asynchronous job reporting saved/persistence and backup when applicable.',schema({'uuid':PAGE_UUID,'name':PAGE_NAME},['uuid','name']),False),
-    tool('fstudio_page_copy','Copy a non-reserved Basic page within the active project, using its current designer model if open. Deep-copies native DTO data and refreshes page and nested graphics UUIDs; external resource, address and page references are preserved. The saved copy is registered without automatically opening it. Returns an asynchronous job with page metadata and refreshed_identities.',schema({'uuid':PAGE_UUID,'name':PAGE_NAME},['uuid','name']),False),
-    tool('fstudio_page_delete','Delete a non-reserved Basic page by UUID through the background native API without a confirmation dialog. Backs up its file and, when open, current model; protects the last Basic page, startup/home, active screensaver and special pages. Returns an asynchronous job with confirmed deletion and backup path.',schema({'uuid':PAGE_UUID},['uuid']),False),
+    tool('fstudio_build_start', '在独立私有桌面进程中隔离编译当前已保存工程快照（先保存再编），返回 build_id；不覆盖编辑器工程。', schema(), False),
+    tool('fstudio_build_status', '查询隔离编译 build_id 的状态、compiler_success、错误诊断、产物哈希及 cleanup_complete。建议传 wait_seconds(如 20) 直接等编译结束。', schema({'build_id':BUILD_ID,'wait_seconds':WAIT_SECONDS},['build_id'])),
+    tool('fstudio_build_diagnostics', '只读获取当前原生错误报告服务与构建输出快照（不弹窗）。', schema()),
+    tool('fstudio_canvas_configure_bit_switch', '为空动作列表 SwitchInfo 初始化 KeyDown 本地位开关动作（On/Off/Switch + 本地位地址，单撤销事务）。需保存持久化。', schema({'ref':STR,'action':{'type':'string','enum':['On','Off','Switch']},'address':{'type':'integer','minimum':0,'maximum':4294967295}},['ref','action','address']), False),
+    tool('fstudio_build_cancel', '请求取消隔离编译 build_id，之后继续查 build_status 直到终态且 cleanup_complete=true。', schema({'build_id':BUILD_ID},['build_id']), False),
+    tool('fstudio_pages_list', '列出当前工程所有页面（类型、UUID、ID、分辨率、路径、打开与脏状态）。后台修改仅支持非保留 Basic 页。', schema()),
+    tool('fstudio_page_create', '后台新建并保存一个 Basic 业务页（不自动打开、不弹窗），可选宽高须在型号范围内。', schema({'name':PAGE_NAME,'kind':{'type':'string','enum':['Basic'],'default':'Basic'},'width':PAGE_DIMENSION,'height':PAGE_DIMENSION},['name']), False),
+    tool('fstudio_page_open', '按 pages_list 的 UUID 在后台打开或激活非保留 Basic 业务页（不弹属性窗）。', schema({'uuid':PAGE_UUID},['uuid']), False),
+    tool('fstudio_page_timer_add', '向活动 Basic 页 TimerList 添加本地位触发定时任务（cycle 单位 100ms，10=1 秒，单撤销事务）。需保存持久化。', schema({'trigger_address':{'type':'integer','minimum':0,'maximum':4294967295},'target_address':{'type':'integer','minimum':0,'maximum':4294967295},'cycle':{'type':'integer','minimum':1,'maximum':2147483647},'action':{'type':'string','enum':['SetON','SetOFF','CycleSwitch']}},['trigger_address','target_address','cycle','action']), False),
+    tool('fstudio_page_rename', '按 UUID 重命名非保留 Basic 页（已打开页走撤销事务需保存；未打开页自动备份并立即保存）。', schema({'uuid':PAGE_UUID,'name':PAGE_NAME},['uuid','name']), False),
+    tool('fstudio_page_copy', '深拷贝同工程非保留 Basic 页并刷新页面与内部控件 UUID（保留外部资源与地址引用，不自动打开）。', schema({'uuid':PAGE_UUID,'name':PAGE_NAME},['uuid','name']), False),
+    tool('fstudio_page_delete', '无弹窗删除非保留 Basic 页并自动备份（保护最后 Basic 页、主页、屏保与系统保留页）。', schema({'uuid':PAGE_UUID},['uuid']), False),
 ]
 # 新工具保留原来的逐控件入口，调用方可以按当前宿主能力选择通路。
 # 点路径是公开属性名组成的路径，不接受索引表达式或任意代码。
@@ -168,6 +170,30 @@ MODEL_READ = schema({'ref': STR, 'member': MEMBER_PATH,
 CANVAS_STYLE = schema({'font_size': {'type': 'number', 'minimum': 8, 'maximum': 120},
                        'color': {'type': 'string', 'pattern': '^#[0-9A-Fa-f]{8}$'},
                        'bold': {'type': 'boolean'}, 'font_name': STR})
+MODBUS_RTU_ENTRY = schema({
+    'member': MEMBER_PATH, 'device_id': PAGE_UUID,
+    'station': {'type': 'integer', 'minimum': 1, 'maximum': 247},
+    'address': {'type': 'integer', 'minimum': 1, 'maximum': 65536},
+    'bit': {'type': 'integer', 'minimum': 0, 'maximum': 15},
+}, ['member', 'device_id', 'station', 'address'])
+NUMERIC_ZOOM_SPEC = schema({
+    'gain': {'type': 'number'}, 'offset': {'type': 'number'},
+    'decimal_scaling': {'type': 'boolean'},
+}, ['gain', 'offset', 'decimal_scaling'])
+NUMERIC_LIMITS_SPEC = schema({
+    'min': {'type': 'number', 'minimum': -32768, 'maximum': 65535},
+    'max': {'type': 'number', 'minimum': -32768, 'maximum': 65535},
+    'use_limit': {'type': 'boolean', 'enum': [True]},
+}, ['min', 'max', 'use_limit'])
+BIT_SWITCH_SPEC = schema({
+    'action': {'type': 'string', 'enum': ['On', 'Off', 'Switch']},
+    'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+}, ['action', 'address'])
+SWITCH_ACTION_SPEC = schema({
+    'action_type': {'type': 'string', 'enum': ['WindowOper', 'Word', 'DataTransfer', 'RecipeTransfer', 'Print']},
+    'source_address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+    'target_address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295},
+}, ['action_type'])
 CANVAS_PRESET_FIELDS = {
     'tool': STR,
     'tool_properties': {'type': 'object', 'maxProperties': 20, 'additionalProperties': {}},
@@ -175,21 +201,28 @@ CANVAS_PRESET_FIELDS = {
     'local_addresses': {'type': 'array', 'maxItems': 8, 'items': schema({
         'member': MEMBER_PATH, 'address': {'type': 'integer', 'minimum': 0, 'maximum': 4294967295}
     }, ['member', 'address'])},
+    'modbus_rtu_addresses': {'type': 'array', 'maxItems': 8, 'items': MODBUS_RTU_ENTRY},
+    'numeric_zoom': NUMERIC_ZOOM_SPEC,
+    'numeric_limits': NUMERIC_LIMITS_SPEC,
+    'bit_switch': BIT_SWITCH_SPEC,
+    'switch_action': SWITCH_ACTION_SPEC,
     'text': {'type': 'string', 'maxLength': 4096}, 'text_style': CANVAS_STYLE,
 }
 CANVAS_WIDGET = schema(dict(CANVAS_PRESET_FIELDS, name=KEY, preset=KEY, x=NUM, y=NUM,
     width={'type': 'number', 'minimum': 1, 'maximum': 16384},
     height={'type': 'number', 'minimum': 1, 'maximum': 16384}), ['name', 'x', 'y', 'width', 'height'])
 TOOLS += [
-    tool('fstudio_model_get_many', '一次读取 1..100 个原生公开属性或显式集合页，支持 Position.Width 等点路径；复杂值和集合默认返回本会话句柄，指定index/offset才读取集合内容，不缓存属性值。用于已知属性回读。',
+    tool('fstudio_model_get_many', '一次批量读取 1..100 个点路径属性或显式集合页（集合默认仅返句柄，传 index/offset 才展开）。',
          schema({'reads': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': MODEL_READ}}, ['reads'])),
-    tool('fstudio_model_apply_many', '将同一组点路径属性应用到同页或同草稿的多个句柄。展开后最多 100 项；先校验全部目标，使用一个原生撤销事务，失败回滚。保存工程后持久化。',
+    tool('fstudio_model_apply_many', '把同一组点路径属性应用到同页或同草稿多个句柄（展开<=100 项，单撤销事务，失败回滚）。需保存持久化。',
          schema({'refs': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': STR},
                  'properties': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': PROPERTY_VALUE}}, ['refs', 'properties']), False),
-    tool('fstudio_canvas_snapshot', '紧凑回读当前页面顶层控件的名称、UUID、句柄、类型和实际边界，包括公共页自身内容。可用 page_uuid 防止读错页，names 精确筛选并报告缺失/重名。按 next_offset 分页；不合成继承的公共页、不展开组，不等于截图或运行验收。',
+    tool('fstudio_canvas_snapshot', '紧凑回读当前页顶层控件（名称/UUID/句柄/类型/实际边界），支持 page_uuid 守卫、names/name_prefix/types 筛选及 members(最多 10 个点路径)顺带回读属性值。不含继承公共页与组内子项。',
          schema({'page_uuid': PAGE_UUID, 'names': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'items': STR},
+                 'name_prefix': STR, 'types': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'items': STR},
+                 'members': {'type': 'array', 'minItems': 1, 'maxItems': 10, 'items': MEMBER_PATH},
                  'offset': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}})),
-    tool('fstudio_canvas_create_many', '在当前 Basic 业务页一次创建 1..30 个原生控件；先配置完整草稿，再用一个原生撤销组批量插入。支持样式预设、点路径 properties、本地地址、StaticTextTool 的 text/text_style；StaticTextTool必须提供非空白text，properties和tool_properties值仅支持标量。名称和边界须逐项填写。拒绝重名；只创建不是 upsert，超时查询同一 job_id，不能重复提交。检查实际边界与 bounds_adjusted，保存后再验证重开/编译。',
+    tool('fstudio_canvas_create_many', '在当前 Basic 页一次创建 1..30 个控件（单撤销组）。tool 支持短名如 StaticTextTool/NumericCharTool；支持 presets、properties、local_addresses、modbus_rtu_addresses、numeric_zoom、numeric_limits、bit_switch、switch_action 及静态文字 text/text_style（文字须非空白）。拒绝重名（非 upsert），检查 bounds_adjusted 后保存。',
          schema({'page_uuid': PAGE_UUID, 'widgets': {'type': 'array', 'minItems': 1, 'maxItems': 30, 'items': CANVAS_WIDGET},
                  'presets': {'type': 'object', 'maxProperties': 20, 'additionalProperties': schema(CANVAS_PRESET_FIELDS)}}, ['widgets']), False),
 ]
@@ -198,101 +231,152 @@ BY_NAME = {t['name']: t for t in TOOLS}
 # 将宿主已有的原生开关动作初始化器暴露为标准 MCP 工具，不依赖具体工程的页面结构。
 # 仅配置草稿/画布中的原生开关，不执行动作，不读写硬件；宿主仍拒绝非空动作列表。
 _switch_action_tool = tool('fstudio_canvas_configure_switch_action',
-    'Initialize one supported native action on a SwitchInfo with an empty action list. The host does not execute the action. Save the project separately.',
+    '为空动作列表 SwitchInfo 初始化一个原生动作（WindowOper/Word/DataTransfer/RecipeTransfer/Print），返回带作用域的动作句柄。需保存持久化。',
     schema({'ref': STR, 'action_type': {'type':'string','enum':['WindowOper','Word','DataTransfer','RecipeTransfer','Print']}}, ['ref','action_type']), False)
 TOOLS.append(_switch_action_tool)
 BY_NAME[_switch_action_tool['name']] = _switch_action_tool
-_public_open_tool=tool('fstudio_public_page_open','Open only the current project native PublicWindow using its fixed manager identity, without changing page ID/type or opening settings. Ordinary Basic-page protections remain unchanged.',schema(),False)
+_public_open_tool=tool('fstudio_public_page_open','打开当前工程的原生公共页（PublicWindow），不修改页面编号与类型、不弹设置窗。',schema(),False)
 TOOLS.append(_public_open_tool)
 BY_NAME[_public_open_tool['name']]=_public_open_tool
 for _preview_tool in [
-    tool('fstudio_canvas_render','Render the active native editor canvas to a workspace PNG. This is editor rendering, not simulator verification.',schema({'file':STR},['file'])),
-    tool('fstudio_simulate_offline','Save the active project and request the native simulator with IsOnLine=false. This starts an offline simulator window and never selects online mode.',schema(),False),
-    tool('fstudio_simulate_compiled','验证成功隔离编译的完整源码清单和输出哈希与当前已保存工程相符后，将生成输出复制到本工程Bin，并通过官方完整参数启动离线FCS/FSGUI（SimPlc）。不重复编译、不清除记录，不允许传入程序或命令行；拒绝已有模拟器或未保存页面。build_id必须属于当前同一工程且已compiler_success=true。',schema({'build_id':BUILD_ID},['build_id']),False),
-    tool('fstudio_simulator_helper_close','GUI已正常退出后，仅向本宿主实际创建并持有的FCS隐藏窗口请求正常关闭；不接受PID，不强制终止、不按名字批量关闭。',schema(),False),
-    tool('fstudio_simulator_capture','Capture the client area of the FSGUI process newly started by this host offline request. Does not accept arbitrary process or window IDs.',schema({'file':STR},['file'])),
-    tool('fstudio_simulator_close','向当前宿主本次离线启动的模拟器窗口请求正常关闭。只接受已验证的进程归属，不接受进程ID，不强制终止进程。',schema(),False),
-    tool('fstudio_simulator_close_project_preview','正常关闭当前原生宿主启动的本工程离线预览。只匹配官方FSGUI路径、当前宿主父PID、当前工程Bin/fshmi.bin和RunMode=SimPlc，不接受PID参数或强制终止。',schema(),False)
+    tool('fstudio_canvas_render','将当前编辑器画布渲染导出为工作区 PNG（编辑态截图，不替代模拟器验收）。',schema({'file':STR},['file'])),
+    tool('fstudio_simulate_offline','保存工程并调用厂商原生离线模拟入口（IsOnLine=false）。',schema(),False),
+    tool('fstudio_simulate_compiled','核对成功编译 build_id 的源码清单与产物哈希后写入本工程 Bin 并启动官方离线预览（SimPlc），保留 temp 记录且不重复编译。',schema({'build_id':BUILD_ID},['build_id']),False),
+    tool('fstudio_simulator_helper_close','在模拟窗口退出后，正常关闭本宿主创建的 FCS 隐藏辅助进程（不强制终止）。',schema(),False),
+    tool('fstudio_simulator_capture','截取当前宿主启动的离线模拟器窗口客户区并保存为工作区 PNG。',schema({'file':STR},['file'])),
+    tool('fstudio_simulator_close','向本宿主启动的离线模拟器窗口请求正常关闭（核实归属，不强制终止）。',schema(),False),
+    tool('fstudio_simulator_close_project_preview','正常关闭当前宿主启动的本工程离线预览窗口（匹配路径、父 PID、fshmi.bin 与 SimPlc）。',schema(),False)
 ]:
     TOOLS.append(_preview_tool)
     BY_NAME[_preview_tool['name']]=_preview_tool
 
 
 def validate(value, spec, at='arguments'):
-    """按工具 schema 校验参数；不匹配时抛出带字段路径的 ValueError。
-
-    整数保持任意精度，仅浮点数检查有限性，避免非法大整数触发内部溢出。
-    此函数仅校验输入，不分发原生操作。
-    """
+    """按工具 schema 校验参数；不匹配时抛出带字段路径和合法范围的 ValueError。"""
     typ = spec.get('type')
     good = {'object': isinstance(value, dict), 'array': isinstance(value, list),
             'string': isinstance(value, str), 'integer': type(value) is int,
             'number': type(value) is int or (type(value) is float and math.isfinite(value)),
             'boolean': type(value) is bool}
     if typ and not good[typ]:
-        raise ValueError(f'{at}: expected {typ}')
+        raise ValueError(f'{at}: expected {typ}, got {type(value).__name__}')
     if 'enum' in spec and value not in spec['enum']:
-        raise ValueError(f'{at}: value is not supported')
+        raise ValueError(f'{at}: value {value!r} is not supported; expected one of {spec["enum"]}')
     if isinstance(value, dict):
-        if not spec.get('minProperties', 0) <= len(value) <= spec.get('maxProperties', 1000000):
-            raise ValueError(f'{at}: invalid object property count')
+        min_p, max_p = spec.get('minProperties', 0), spec.get('maxProperties', 1000000)
+        if not min_p <= len(value) <= max_p:
+            raise ValueError(f'{at}: object property count {len(value)} outside allowed range [{min_p}, {max_p}]')
         for key in spec.get('required', []):
             if key not in value: raise ValueError(f'{at}.{key}: required')
         properties = spec.get('properties', {})
         additional = spec.get('additionalProperties', True)
         extra = set(value) - set(properties)
         if extra and additional is False:
-            raise ValueError(f'{at}: unknown fields {sorted(extra)}')
+            raise ValueError(f'{at}: unknown fields {sorted(extra)}; allowed {sorted(properties)}')
         for key, item in value.items():
             if key in properties:
                 validate(item, properties[key], at + '.' + key)
             elif isinstance(additional, dict):
                 validate(item, additional, at + '.' + key)
     if typ == 'array':
-        if not spec.get('minItems', 0) <= len(value) <= spec.get('maxItems', 1000000): raise ValueError(f'{at}: invalid array length')
+        min_i, max_i = spec.get('minItems', 0), spec.get('maxItems', 1000000)
+        if not min_i <= len(value) <= max_i:
+            raise ValueError(f'{at}: array length {len(value)} outside allowed range [{min_i}, {max_i}]')
         for i, item in enumerate(value): validate(item, spec['items'], f'{at}[{i}]')
     if typ == 'string':
-        if not spec.get('minLength', 0) <= len(value) <= spec.get('maxLength', 1000000): raise ValueError(f'{at}: invalid string length')
-        if 'pattern' in spec and not re.fullmatch(spec['pattern'], value): raise ValueError(f'{at}: invalid format')
+        min_l, max_l = spec.get('minLength', 0), spec.get('maxLength', 1000000)
+        if not min_l <= len(value) <= max_l:
+            raise ValueError(f'{at}: string length {len(value)} outside allowed range [{min_l}, {max_l}]')
+        if 'pattern' in spec and not re.fullmatch(spec['pattern'], value):
+            raise ValueError(f'{at}: invalid format (must match {spec["pattern"]})')
     if typ in ('number', 'integer'):
-        if not spec.get('minimum', -math.inf) <= value <= spec.get('maximum', math.inf): raise ValueError(f'{at}: outside allowed range')
+        lo, hi = spec.get('minimum', -math.inf), spec.get('maximum', math.inf)
+        if not lo <= value <= hi:
+            raise ValueError(f'{at}: value {value} outside allowed range [{lo}, {hi}]')
 
 
 class NativeBridge:
-    def __init__(self, bin_dir):
-        exe = HERE / 'artifacts/FStudioBridge.exe'
-        for path in (exe, bin_dir / 'Flexem.Studio.Core.dll', bin_dir / 'Flexem.Studio.Dtos.dll'):
-            if not path.is_file(): raise RuntimeError(f'Missing runtime file: {path}')
-        self.proc = subprocess.Popen([str(exe), str(bin_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, encoding='utf-8', bufsize=1,
-                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        self.responses = queue.Queue()
+    """延迟启动的离线 DTO 桥接客户端：未调用离线工具时不常驻后台进程，意外退出后可按需重建。"""
+
+    def __init__(self, bin_dir, lazy=True):
+        self.bin_dir = Path(bin_dir)
+        self.exe = HERE / 'artifacts/FStudioBridge.exe'
+        self.proc = None
+        self.responses = None
         self.stderr = deque(maxlen=20)
+        self._lock = threading.Lock()
+        if not lazy:
+            self._ensure_started()
+
+    def _ensure_started(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        for path in (self.exe, self.bin_dir / 'Flexem.Studio.Core.dll', self.bin_dir / 'Flexem.Studio.Dtos.dll'):
+            if not path.is_file():
+                raise RuntimeError(f'Missing runtime file: {path}')
+        self.stderr = deque(maxlen=20)
+        self.responses = queue.Queue()
+        proc = subprocess.Popen(
+            [str(self.exe), str(self.bin_dir)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', bufsize=1,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        self.proc = proc
+        responses = self.responses
+        stderr_buf = self.stderr
         def reader():
-            for line in self.proc.stdout: self.responses.put(line)
-            self.responses.put(None)
+            for line in proc.stdout:
+                responses.put(line)
+            responses.put(None)
         threading.Thread(target=reader, daemon=True).start()
-        threading.Thread(target=lambda: self.stderr.extend(self.proc.stderr), daemon=True).start()
+        threading.Thread(target=lambda: stderr_buf.extend(proc.stderr), daemon=True).start()
 
     def call(self, op, **args):
-        if self.proc.poll() is not None: raise RuntimeError('Native bridge exited: ' + ''.join(self.stderr)[-2000:])
-        self.proc.stdin.write(json.dumps({'op': op, 'args': args}, ensure_ascii=False, allow_nan=False) + '\n')
-        self.proc.stdin.flush()
-        try: line = self.responses.get(timeout=30)
-        except queue.Empty:
-            # 传输期限无法证明提交是否发生，调用者必须先核对目标文件，不能自动重发修改。
-            self.proc.kill(); raise RuntimeError('Native bridge timed out; outcome is unknown. Inspect destination files before retrying')
-        if line is None: raise RuntimeError('Native bridge closed: ' + ''.join(self.stderr)[-2000:])
-        result = json.loads(line)
-        if not result.get('ok'): raise RuntimeError(result.get('error', 'Native bridge failed'))
-        return result['data']
+        with self._lock:
+            self._ensure_started()
+            try:
+                self.proc.stdin.write(json.dumps({'op': op, 'args': args}, ensure_ascii=False, allow_nan=False) + '\n')
+                self.proc.stdin.flush()
+            except OSError as exc:
+                self.close()
+                raise RuntimeError(f'Native bridge write failed: {exc}')
+            try:
+                line = self.responses.get(timeout=30)
+            except queue.Empty:
+                # 传输期限无法证明提交是否发生，调用者必须先核对目标文件，不能自动重发修改。
+                self.proc.kill()
+                self.proc = None
+                raise RuntimeError('Native bridge timed out; outcome is unknown. Inspect destination files before retrying')
+            if line is None:
+                err = ''.join(self.stderr)[-2000:]
+                self.close()
+                raise RuntimeError('Native bridge closed: ' + err)
+            result = json.loads(line)
+            if not result.get('ok'):
+                raise RuntimeError(result.get('error', 'Native bridge failed'))
+            return result['data']
 
     def close(self):
-        if self.proc.poll() is None:
-            self.proc.stdin.close()
-            try: self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired: self.proc.kill(); self.proc.wait(timeout=3)
-        for stream in (self.proc.stdout, self.proc.stderr): stream.close()
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 class FStudio:
@@ -644,8 +728,163 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
     def visible_state(self):
         return self.visible.read('state')
 
-    def visible_start(self):
-        return self.visible.start(self.bin)
+    def visible_start(self, wait_seconds=0):
+        return self.visible.start(self.bin, wait_seconds=wait_seconds)
+
+    def _project_devices(self, project_dir):
+        cfg = project_dir / 'HMI/System/ConnectInfo.cfg'
+        if not cfg.is_file():
+            return {}
+        root = ET.parse(cfg).getroot()
+        ports = []
+        for p in root.findall(f'.//{NAMESPACE}LocalConnectionInfo/{NAMESPACE}Ports/{NAMESPACE}PortInfo'):
+            used = (p.findtext(NAMESPACE + 'IsUsed') or 'false').lower() == 'true'
+            plc_id = int(p.findtext(NAMESPACE + 'PLCID') or '0')
+            plc_name = p.findtext(NAMESPACE + 'PLCName') or ''
+            mode = p.findtext(NAMESPACE + 'Mode') or 'Master'
+            row = {
+                'port': p.findtext(NAMESPACE + 'PortName') or '',
+                'device_id': p.findtext(NAMESPACE + 'DeviceId') or '',
+                'is_used': used,
+                'plc_id': plc_id,
+                'plc_name': plc_name,
+                'mode': mode,
+                'baud': int(p.findtext(NAMESPACE + 'Baud') or '0'),
+                'default_station': int(p.findtext(NAMESPACE + 'DefaultStation') or '1'),
+                'modbus_rtu_ready': used and plc_id == 4 and plc_name == 'Modbus RTU' and mode == 'Master',
+            }
+            if used or plc_id == 4:
+                ports.append(row)
+        eth = []
+        for e in root.findall(f'.//{NAMESPACE}EthernetConnectionInfo/{NAMESPACE}InternetPLCInfos/{NAMESPACE}InternetPLCInfo'):
+            eth.append({
+                'alias': e.findtext(NAMESPACE + 'DeviceAlias') or '',
+                'device_id': e.findtext(NAMESPACE + 'DeviceId') or '',
+                'plc_id': int(e.findtext(NAMESPACE + 'PLCID') or '0'),
+                'plc_name': e.findtext(NAMESPACE + 'PLCName') or '',
+            })
+        return {
+            'model': root.findtext(NAMESPACE + 'Name'),
+            'color_depth': int(root.findtext(NAMESPACE + 'AdjustedColor') or '0') or None,
+            'local_device_id': root.findtext(NAMESPACE + 'DeviceId'),
+            'serial_ports': ports,
+            'ethernet_plcs': eth,
+        }
+
+    def session_overview(self):
+        """单次调用汇总工作区、宿主、活动工程、页面及通信设备上下文，减少开场多轮查询。"""
+        projects = []
+        if self.workspace.is_dir():
+            for child in sorted(self.workspace.iterdir()):
+                if not child.is_dir() or child.name.startswith('.'):
+                    continue
+                entries = list(child.glob('*.fsprj'))
+                if len(entries) == 1:
+                    utf16_len = len(str(child.resolve()).encode('utf-16-le')) // 2
+                    projects.append({'name': child.name, 'entry': str(entries[0]), 'path_utf16_len': utf16_len, 'path_ok': utf16_len <= 90})
+        addin_dir = HERE / 'artifacts/visible-addin'
+        overview = {
+            'api_version': API_VERSION,
+            'workspace': str(self.workspace),
+            'fstudio_bin': str(self.bin),
+            'addin_installed': (addin_dir / 'FStudioMcp.addin').is_file() and (addin_dir / 'FStudioMcp.Visible.dll').is_file(),
+            'pending_host_restart': (addin_dir / 'pending-update.json').is_file(),
+            'workspace_projects': projects,
+            'host_running': False,
+            'host': None,
+            'active_project': None,
+            'pages_summary': None,
+            'active_canvas': None,
+        }
+        try:
+            health = self.visible.request('health')
+        except RuntimeError as exc:
+            overview['host_note'] = str(exc)
+            return overview
+        overview['host_running'] = True
+        host_ws = health.get('workspace', '')
+        overview['host'] = {
+            'pid': health.get('pid'),
+            'version': health.get('version'),
+            'version_match': health.get('version') == API_VERSION,
+            'workspace': host_ws,
+            'workspace_match': bool(host_ws) and Path(host_ws).resolve() == self.workspace,
+            'features': health.get('features', []),
+        }
+        try:
+            state = self.visible.read('state')
+        except RuntimeError as exc:
+            overview['host_note'] = str(exc)
+            return overview
+        project_file = state.get('project') if isinstance(state, dict) else None
+        if not project_file:
+            return overview
+        project_path = Path(project_file).resolve()
+        active = {'file': str(project_path), 'name': project_path.parent.name}
+        try:
+            active.update(self._project_devices(project_path.parent))
+        except Exception as exc:
+            active['device_parse_error'] = str(exc)
+        overview['active_project'] = active
+        try:
+            pages_info = self.visible.read('pages_list')
+            pages = pages_info.get('pages', []) if isinstance(pages_info, dict) else []
+            overview['pages_summary'] = [
+                {'uuid': p.get('uuid'), 'id': p.get('id'), 'name': p.get('name'), 'type': p.get('type'),
+                 'width': p.get('width'), 'height': p.get('height'), 'opened': p.get('opened'), 'dirty': p.get('dirty')}
+                for p in pages if p.get('type') in ('Basic', 'Public') and int(p.get('id', 0)) < 29000
+            ]
+        except RuntimeError:
+            pass
+        try:
+            snap = self.visible.read('drawing_snapshot', limit=1)
+            if isinstance(snap, dict) and 'page' in snap:
+                overview['active_canvas'] = {
+                    'page': snap['page'],
+                    'total_widgets': snap.get('total_count'),
+                    'duplicate_name_count': snap.get('duplicate_name_count'),
+                    'dirty': snap.get('dirty'),
+                }
+        except RuntimeError:
+            pass
+        return overview
+
+    def drawing_tools(self, query=''):
+        """优先从运行中宿主读取真实绘图工具与属性枚举；未启动宿主时返回已验证的常用工具速查表。"""
+        query = (query or '').strip()
+        try:
+            return self.visible.read('drawing_tools', query=query)
+        except RuntimeError:
+            baseline = [
+                {'name': 'StaticTextTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.StaticTextTool', 'status': 'supported', 'note': '静态文字，批量创建须提供非空白 text'},
+                {'name': 'RectangleTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.RectangleTool', 'status': 'supported', 'note': '矩形卡片/底板/分割线'},
+                {'name': 'EllipseTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.EllipseTool', 'status': 'supported', 'note': '椭圆/圆点（禁止读 EllipseInfo.Normal）'},
+                {'name': 'LineTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.LineTool', 'status': 'supported', 'note': '直线'},
+                {'name': 'NumericCharTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.NumericCharTool', 'status': 'supported', 'note': '数值显示/输入，tool_properties.OperationAttrib 可选 NumericDisplay/NumericInput'},
+                {'name': 'BitLampTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.BitLampTool', 'status': 'supported', 'note': '位状态灯'},
+                {'name': 'WordLampTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.WordLampTool', 'status': 'supported', 'note': '多状态字指示灯'},
+                {'name': 'SwitchTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SwitchTool', 'status': 'supported', 'note': '多功能开关/切页按钮，批量可用 bit_switch 或 switch_action'},
+                {'name': 'StaticPictureTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.StaticPictureTool', 'status': 'supported', 'note': '静态图片，配合 fstudio_import_image(repair_origin=true)'},
+                {'name': 'BarTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.BarTool', 'status': 'supported', 'note': '柱状图/扇形进度弧(Sector)，量程属性拼写为 Minimun/Maximun'},
+                {'name': 'MeterTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.MeterTool', 'status': 'supported', 'note': '指针仪表'},
+                {'name': 'TrendChartTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.TrendChartTool', 'status': 'supported', 'note': '趋势图（须先配 PauseAddress，Direction 用 LeftToRight）'},
+                {'name': 'AlarmDisplayTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.AlarmDisplayTool', 'status': 'supported', 'note': '报警显示'},
+                {'name': 'CameraTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.CameraTool', 'status': 'compiler_rejected'},
+                {'name': 'DataTransmissionTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.DataTransmissionTool', 'status': 'compiler_rejected'},
+                {'name': 'PipeTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.PipeTool', 'status': 'compiler_rejected'},
+                {'name': 'SliderTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.SliderTool', 'status': 'compiler_rejected'},
+                {'name': 'StopWatchTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.StopWatchTool', 'status': 'compiler_rejected'},
+                {'name': 'StreamingMediaTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.StreamingMediaTool', 'status': 'compiler_rejected'},
+                {'name': 'TimePieceTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.TimePieceTool', 'status': 'compiler_rejected'},
+                {'name': 'TimerTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.TimerTool', 'status': 'compiler_rejected'},
+                {'name': 'WindowSelectorTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.WindowSelectorTool', 'status': 'guarded_unsupported'},
+                {'name': 'WebCameraTool', 'full_name': 'Flexem.Studio.GraphicsDesigner.Tools.WebCameraTool', 'status': 'not_passed'},
+            ]
+            if query:
+                q = query.lower()
+                baseline = [t for t in baseline if q in t['name'].lower() or q in t['full_name'].lower() or q in t.get('note', '').lower()]
+            return {'tools': baseline, 'count': len(baseline), 'source': 'offline_baseline',
+                    'note': 'FStudio 宿主未启动；启动宿主后可获取全部 50+ 原生工具及实时 tool_properties 枚举值。'}
 
     @staticmethod
     def check_native_project_directory(directory):
@@ -718,7 +957,10 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         return self.visible.request('native_factory', **args)
 
     def canvas_prepare(self, **args):
-        return self.visible.request('drawing_prepare', **args)
+        normalized = dict(args)
+        if 'tool' in normalized:
+            normalized['tool'] = normalize_tool_name(normalized['tool'])
+        return self.visible.request('drawing_prepare', **normalized)
 
     def canvas_commit(self, **args):
         return self.visible.request('drawing_commit', **args)
@@ -728,6 +970,15 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
 
     def canvas_graphic_remove(self, ref):
         return self.visible.request('drawing_remove_graphic', ref=ref)
+
+    def canvas_remove_many(self, refs, page_uuid=None):
+        """先在本地拒绝重复句柄，再交给宿主在一个原生撤销事务中原子删除。"""
+        if len(set(refs)) != len(refs):
+            raise ValueError('Duplicate model reference in refs')
+        args = {'refs': refs}
+        if page_uuid is not None:
+            args['page_uuid'] = page_uuid
+        return self.visible.request('drawing_remove_many', **args)
 
     def canvas_state(self):
         return self.visible.read('drawing_state')
@@ -818,7 +1069,7 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         return self.visible.request('page_set_global_setting', **args)
 
     def sampling_list(self):
-        return self.visible.request('page_sampling_list')
+        return self.visible.read('page_sampling_list')
 
     def sampling_remove(self, sample_id):
         return self.visible.request('page_sampling_remove', sample_id=sample_id)
@@ -880,7 +1131,8 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
                               '<PictureOrigin>File</PictureOrigin> after the ImageImportPath element. For automatic '
                               'repair, pass repair_origin=true on the initial import; populated controls reject reimport.')
             return result
-        # 自动修补：保存 -> 关闭 -> 修补页面 XML -> 重开
+        # 自动修补：先等待图片数据写入成功 -> 保存 -> 关闭 -> 修补页面 XML -> 重开
+        self._wait_job(job)
         save_job = self.visible.request('save_project')
         self._wait_job(save_job)
         close_job = self.visible.request('close_project')
@@ -910,6 +1162,7 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         if not isinstance(job, dict) or 'job_id' not in job:
             return job
         deadline = time.monotonic() + timeout
+        delay = 0.02
         while True:
             # 快任务的首次应答已携带终态，直接消费，避免额外管道往返。
             state = job
@@ -922,14 +1175,19 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
             job = self.visible.request('job', job_id=job['job_id'])
             if job.get('status') in ('completed', 'failed'):
                 continue
-            time.sleep(0.2)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.2)
 
     def build_start(self):
         state=self.visible.read('state')
         if not state.get('project'):raise RuntimeError('No active project; wait for native state before starting a build')
         return self.builds.start(state['project'])
 
-    def build_status(self, build_id):
+    def build_status(self, build_id, wait_seconds=0):
+        if wait_seconds and wait_seconds > 0:
+            return self.builds.wait_status(build_id, wait_seconds=wait_seconds)
         return self.builds.status(build_id)
 
     def build_diagnostics(self):
@@ -998,8 +1256,10 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
     def visible_save(self):
         return self.visible.request('save_project')
 
-    def visible_job(self, job_id):
-        return self.visible.request('job',job_id=job_id)
+    def visible_job(self, job_id, wait_seconds=0):
+        if wait_seconds and wait_seconds > 0:
+            return self.visible.wait_job(job_id, wait_seconds=wait_seconds)
+        return self.visible.request('job', job_id=job_id)
 
     def clone_widget(self, project, page_id, source_file, widget_id, name):
         folder = self.project(project)
@@ -1129,7 +1389,7 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
                 'native_model_batch_edit':'page_geometry_native_undo_redo_save_reopen_prevalidation_and_UI_guards_host_verified',
                 'compile':'background_BuildAsync_F010_native_compiler_success_no_dialog_foreground_preserved_verified',
                 'compile_cancel':'cancellation_and_owned_process_cleanup_verified',
-                'simulation':'background_api_not_implemented_end_to_end_not_verified',
+                'simulation':'offline_preview_via_simulate_compiled_and_simulate_offline_with_capture_and_owned_close',
                 'download':'native_command_discovery_only','hardware':'not_verified'},
                 'validation_baseline':{'fstudio_version':'3.0.15685.0','model':'F010',
                 'scope':'representative_configurations_not_all_modes_or_hardware_runtime',
@@ -1176,7 +1436,7 @@ def serve(service):
                 result = {'protocolVersion': version if version in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                           'capabilities': {'tools': {'listChanged':False}},
                           'serverInfo': {'name':'fstudio-dll-mcp','version':API_VERSION},
-                          'instructions':'优先 canvas_snapshot 定位控件、model_get_many 批量回读、model_apply_many/model_set_many 批量修改。创建已验证的控件用 canvas_create_many 和 presets；特殊控件用 canvas_prepare 后配置并 canvas_commit。批量创建不是 upsert，续做先按唯一名称查询。快速任务可直接返回 completed/result；仍排队时仅查询同一 job_id，勿重复提交写操作。检查 bounds_adjusted 与实际边界，保存后核验重开和编译。宿主 DLL 与 Python 服务都需升级。公共页和组内内容不包含在快照中，结构检查不代表截图、模拟或硬件验证。visible_run_command 禁用；不调出属性窗口，不执行鼠标拖动。'}
+                          'instructions':'开场先调 fstudio_session_overview 看清工程/页面/设备/宿主状态；未启动时用 fstudio_visible_start(wait_seconds=15) 一次等就绪。查控件名与属性用 fstudio_drawing_tools。定位与回读优先 fstudio_canvas_snapshot（支持 name_prefix/types/members 顺带读属性）和 fstudio_model_get_many；批量修改用 model_apply_many/model_set_many；批量删除用 canvas_remove_many。批量新建用 canvas_create_many + presets，tool 支持短名（如 StaticTextTool/NumericCharTool/SwitchTool），且支持一次配完 local_addresses、modbus_rtu_addresses、numeric_zoom、numeric_limits、bit_switch、switch_action。批量创建不是 upsert，重名会拒绝；检查 bounds_adjusted 后保存，并用 fstudio_build_start + fstudio_build_status(wait_seconds=20) 隔离编译验证。若慢操作返回 job_id，用 fstudio_visible_job(job_id, wait_seconds=15) 续查同一任务，勿重复提交写操作。'}
             elif method == 'ping': result = {}
             elif not ready: raise ValueError('Initialize and send notifications/initialized first')
             elif method == 'tools/list': result = {'tools': TOOLS}

@@ -23,7 +23,7 @@ namespace FStudioMcp {
   static Dispatcher dispatcher;
   const string ExecutionMode="background_with_live_canvas";
   // 端点与健康检查共用 API 版本，便于客户端分辨磁盘已更新但宿主仍加载旧 DLL 的情况。
-  const string ApiVersion="1.1.0-rc";
+  const string ApiVersion="1.1.0";
   // 仅公布实际已实现的通用宿主操作，不把缺失能力或私有扩展声明为可调用接口。
   static readonly string[] HostFeatures={"drawing_snapshot","drawing_snapshot_audit","drawing_snapshot_filters","drawing_create_many","batch_80_widgets","batch_200_members","batch_extended_configs","drawing_remove_many","drawing_tools","drawing_reorder_graphic","drawing_layout_graphics","drawing_duplicate_graphic","read_members","apply_members","member_paths","inline_job_result","inline_wait_ms","concurrent_pipe","keepalive_pipe",
    "page_open_public","page_configure_popup","page_set_background","drawing_configure_modbus_rtu_address","drawing_configure_modbus_tcp_address","drawing_configure_numeric_zoom","drawing_configure_numeric_limits","drawing_configure_window_switch","drawing_configure_word_switch","drawing_configure_switch_appearance",

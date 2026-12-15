@@ -1,6 +1,8 @@
 # 更新日志
 
-## main 上的性能改进（尚未发布新标签）
+## V1.1.0 正式版
+
+Git 标签为 `v1.1.0`，Python 服务与原生宿主的 API 版本均为 `1.1.0`。[下载技能与 MCP 源码一体包](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.1.0/Fstudio_skills.zip) · [SHA-256 校验值](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.1.0/SHA256SUMS.txt)
 
 - 保留 116 个工具和现有调用方式。新增 `--tool-profile canvas`、`--tool-profile offline` 与可选的 `--result-format text`，配套安装脚本也支持这些参数。
 - 新宿主把页面和画布摘要合并到同一次 UI 调度，旧宿主继续分步读取。快照按需读取位置，重叠检测保留原始报告顺序。预设合并、模板枚举、离线 DTO 查询与同名控件更新减少重复工作。

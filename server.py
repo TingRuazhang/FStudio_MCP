@@ -28,7 +28,7 @@ from build_snapshot import input_manifest
 
 HERE = Path(__file__).resolve().parent
 # MCP 初始化返回的 API 版本与本轮原生宿主保持一致；不据此假定当前进程已经加载匹配 DLL。
-API_VERSION = '1.1.0-rc'
+API_VERSION = '1.1.0'
 NAMESPACE = '{http://schemas.flexem.com/fs/model/1}'
 SUPPORTED_PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 DEFAULT_BIN = Path(r'C:\Program Files (x86)\Flexem\FStudio 3.x\Bin')

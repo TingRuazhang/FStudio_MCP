@@ -234,6 +234,7 @@ class ServerOptimizationTests(unittest.TestCase):
             ]
             ov_on = service.session_overview()
             self.assertTrue(ov_on['host_running'])
+            self.assertFalse(ov_on['host']['version_match'])  # 旧 RC 宿主仍可分步读取。
             self.assertTrue(ov_on['host']['workspace_match'])
             self.assertEqual(ov_on['active_project']['model'], 'F010')
             self.assertEqual(ov_on['active_project']['color_depth'], 16)

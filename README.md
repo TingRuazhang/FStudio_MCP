@@ -4,7 +4,7 @@
 
 通过 MCP（Model Context Protocol）把 AI 客户端（Antigravity、Codex、Claude Code 等）接到本机安装的 **FStudio 3**，用大白话描述需求，就能自动建工程、画页面、绑寄存器、保存、后台编译并截图预览。
 
-- **版本**　`main` 包含 [V1.1.0 RC](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc) 发布后的性能优化。要使用下文的精简模式，请从 `main` 构建。
+- **当前正式版**　[V1.1.0](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0) · [下载技能与 MCP 源码一体包](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.1.0/Fstudio_skills.zip) · [SHA-256 校验值](https://github.com/TingRuazhang/FStudio_MCP/releases/download/v1.1.0/SHA256SUMS.txt)
 - **工具数量**　默认 116 个，日常绘图可选 31 个，离线文件操作可选 14 个
 - **开源协议**：[MIT 许可证](LICENSE)（允许商用、修改和分发，须保留版权声明）
 
@@ -110,7 +110,7 @@ cd C:\MCP\FStudio_MCP
 - **方式 A（已有仓库）**：直接把仓库里的 `skills\fstudio-skills` 复制到客户端技能目录：
   - Antigravity：`~/.gemini/config/skills/fstudio-skills`
   - Codex：`~/.codex/skills/fstudio-skills`
-- **方式 B（一键下载一体包）**：前往 [V1.1.0 RC Release](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc) 下载 `Fstudio_skills.zip`（内含完整技能文档和 `mcp/` 源码），解压后按 [安装与接入说明](skills/fstudio-skills/references/bundled-mcp.md) 运行 `scripts\setup_mcp.ps1` 即可。
+- **方式 B（一体包）**　前往 [V1.1.0 正式版](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0) 下载 `Fstudio_skills.zip`（内含完整技能文档和 `mcp/` 源码），解压后按 [安装与接入说明](skills/fstudio-skills/references/bundled-mcp.md) 运行 `scripts\setup_mcp.ps1` 即可。
 
 ---
 

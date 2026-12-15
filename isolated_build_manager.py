@@ -76,7 +76,8 @@ class IsolatedBuildManager:
         state = self.status(build_id)
         if not wait_seconds or wait_seconds <= 0:
             return state
-        deadline = time.monotonic() + min(float(wait_seconds), 30.0)
+        # save_and_build 允许 60 秒，build_status 的 30 秒上限由工具 schema 检查。
+        deadline = time.monotonic() + min(float(wait_seconds), 60.0)
         while True:
             if state.get('status') in TERMINAL and state.get('cleanup_complete', False):
                 return state

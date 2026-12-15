@@ -7,6 +7,7 @@ baseline 编译指定 Git 提交的宿主源码，默认固定旧版 3a03219；o
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -53,17 +54,13 @@ def compile_host(mode, directory, baseline_ref='3a03219'):
     """编译独立 DLL，不覆盖已安装插件或宿主设置；基线从 Git 中读取。"""
     sources = directory / 'src'
     sources.mkdir(parents=True)
-    names = ['VisibleHost.cs', 'LiveModels.cs', 'ProjectCreation.cs', 'NativeDrawing.cs',
-             'BackgroundBuild.cs', 'BuildLogCapture.cs', 'NativePages.cs']
     if mode == 'baseline':
-        # 从对应版本的安装脚本取得其完整宿主文件清单，避免新版基线漏编新增源文件。
-        import re
         installer = subprocess.check_output(['git', 'show', f'{baseline_ref}:install-visible-host.ps1'], cwd=ROOT).decode('utf8')
-        names = list(dict.fromkeys(re.findall(r'src\\([A-Za-z_][A-Za-z_0-9]*\.cs)', installer)))
-        if not names:
-            raise ValueError('Baseline installer has no host source list')
     else:
-        names.append('BatchDrawing.cs')
+        installer = (ROOT / 'install-visible-host.ps1').read_text(encoding='utf-8-sig')
+    names = list(dict.fromkeys(re.findall(r'src\\([A-Za-z_][A-Za-z_0-9]*\.cs)', installer)))
+    if not names:
+        raise ValueError('Installer has no host source list')
     for name in names:
         target = sources / name
         if mode == 'baseline':
@@ -130,7 +127,7 @@ def run(mode, output, baseline_ref='3a03219'):
     directory.mkdir(parents=True)
     workspace = ROOT / 'projects' / f'perf-{token}'
     service = FStudio(workspace, DEFAULT_BIN)
-    process = None
+    process = host = None
     report = dict(mode=mode, test_scope='本地宿主调用；不含 AI/网络', rounds=[], artifact_dir=str(directory))
     report['baseline_ref'] = subprocess.check_output(['git','rev-parse',baseline_ref],cwd=ROOT,text=True).strip()
     try:
@@ -146,6 +143,7 @@ def run(mode, output, baseline_ref='3a03219'):
             time.sleep(.25)
         report['health'] = host.complete('health')
         assert report['health']['pid'] == process.pid
+        service.visible = host
         # 安装包模板本身可能是旧版本；用原生创建器完成版本迁移，避免升级对话框。
         with zipfile.ZipFile(service._template('F010'), metadata_encoding='gbk') as template:
             xml = template.read('HMI/System/ConnectInfo.cfg').decode('utf-8-sig')
@@ -172,6 +170,11 @@ def run(mode, output, baseline_ref='3a03219'):
             generated, generation_time = measure(host, generate)
             snapshot, read_time = measure(host, lambda: host.complete('drawing_snapshot', page_uuid=page['uuid']) if mode=='optimized' else geometry_legacy(host))
             assert len(snapshot['items']) == 24, snapshot
+            if mode == 'optimized':
+                overview = service.session_overview()
+                assert overview['active_canvas']['total_widgets'] == 24
+                assert overview['active_canvas']['page'] == snapshot['page']
+                assert any(p['uuid'] == page['uuid'] for p in overview['pages_summary'])
             for spec, actual in zip(widgets, snapshot['items']):
                 assert actual['name'] == spec['name'], actual
                 assert actual['bounds'] == {k:spec[k] for k in ('x','y','width','height')}, actual
@@ -225,6 +228,8 @@ def run(mode, output, baseline_ref='3a03219'):
             report['windows'] = process.windows()
         raise
     finally:
+        if host is not None:
+            host.close()
         if process is not None:
             process.close()
         service.native.close()

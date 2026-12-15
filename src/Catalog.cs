@@ -20,8 +20,9 @@ internal static partial class Bridge
         if (widget.GetType().GetProperty("ComponentId") != null) Set(widget,"ComponentId",widgets.Cast<object>().Select(g => Convert.ToInt32(Value(g,"ComponentId"))).DefaultIfEmpty(0).Max()+1);
         widgets.Add(widget); Write(S(a,"output"),target);
         var reread = Read(S(a,"output"));
-        if (json.Serialize(Summarize(target)) != json.Serialize(Summarize(reread))) throw new InvalidDataException("Clone native roundtrip mismatch");
-        return Summarize(reread);
+        var result = Summarize(reread);
+        if (json.Serialize(Summarize(target)) != json.Serialize(result)) throw new InvalidDataException("Clone native roundtrip mismatch");
+        return result;
     }
     static CustomAttributeData Contract(MemberInfo t, string name) {
         return CustomAttributeData.GetCustomAttributes(t).FirstOrDefault(x => x.Constructor.DeclaringType.Name == name);
@@ -31,7 +32,21 @@ internal static partial class Bridge
         foreach (var n in a.NamedArguments) if (n.MemberInfo.Name == name) return n.TypedValue.Value;
         return fallback;
     }
-    static Type[] NativeTypes() { return dtos.GetTypes().Where(t => t.IsPublic && (t.IsEnum || Contract(t, "DataContractAttribute") != null)).ToArray(); }
+    // 离线桥在进程启动时只加载一个 DTO 程序集。元数据可复用，工程内容每次仍从磁盘读取。
+    static Type[] nativeTypes;
+    static ILookup<Tuple<string, string>, Type> documentTypes;
+    static Type[] NativeTypes()
+    {
+        return nativeTypes ?? (nativeTypes = dtos.GetTypes()
+            .Where(t => t.IsPublic && (t.IsEnum || Contract(t, "DataContractAttribute") != null))
+            .OrderBy(t => t.FullName).ToArray());
+    }
+    static Tuple<string, string> DocumentKey(Type t)
+    {
+        var c = Contract(t, "DataContractAttribute");
+        return Tuple.Create((string)Attr(c, "Name", t.Name),
+            (string)Attr(c, "Namespace", "http://schemas.datacontract.org/2004/07/" + t.Namespace));
+    }
     static object TypeEntry(Type t) {
         var c = Contract(t, "DataContractAttribute");
         return Obj("type", t.FullName, "base_type", t.BaseType == null ? null : t.BaseType.FullName,
@@ -40,7 +55,7 @@ internal static partial class Bridge
     }
     static object Catalog(Dictionary<string, object> a) {
         string filter = S(a, "query", "");
-        var matches = NativeTypes().Where(t => t.FullName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).OrderBy(t => t.FullName).ToArray();
+        var matches = NativeTypes().Where(t => t.FullName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
         return Obj("total", matches.Length, "types", matches.Skip((int)N(a,"offset")).Take((int)N(a,"limit",100)).Select(TypeEntry).ToArray(), "status", "discovered_metadata_not_behavior_verified");
     }
     static object TypeSchema(Dictionary<string, object> a) {
@@ -56,8 +71,8 @@ internal static partial class Bridge
         string input = S(a,"input"); string name, ns;
         var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
         using (var reader = XmlReader.Create(input, settings)) { reader.MoveToContent(); name = reader.LocalName; ns = reader.NamespaceURI; }
-        var matches = NativeTypes().Where(t => !t.IsEnum && !t.IsAbstract && (string)Attr(Contract(t,"DataContractAttribute"),"Name",t.Name) == name
-            && (string)Attr(Contract(t,"DataContractAttribute"),"Namespace","http://schemas.datacontract.org/2004/07/"+t.Namespace) == ns).ToArray();
+        if (documentTypes == null) documentTypes = NativeTypes().Where(t => !t.IsEnum && !t.IsAbstract).ToLookup(DocumentKey);
+        var matches = documentTypes[Tuple.Create(name, ns)].ToArray();
         if (matches.Length != 1) throw new ArgumentException("Root has no unique supported native DTO: " + name + " (" + matches.Length + ")");
         var type = matches[0]; object dto;
         using (var stream = File.OpenRead(input)) dto = load.MakeGenericMethod(type).Invoke(null,new object[]{stream});

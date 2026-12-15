@@ -38,7 +38,10 @@ public sealed class ContractPosition {
  public double X {get;set;} public double Y {get;set;} public double Width {get;set;} public double Height {get;set;}
 }
 public sealed class ContractGraphic {
- public string Comment {get;set;} public Guid UniqueId {get;set;} public ContractPosition Position {get;set;}
+ public string Comment {get;set;} public Guid UniqueId {get;set;}
+ ContractPosition position;
+ public static int PositionReads;
+ public ContractPosition Position {get{PositionReads++;return position;}set{position=value;}}
 }
 public sealed class ContractPage {
  public Guid UniqueId {get;set;} public string Name {get;set;} public string Type {get;set;} public int Id {get;set;}
@@ -84,6 +87,73 @@ public static class DrawingContractsHarness {
  static ContractGraphic Graphic(string name,int x){return new ContractGraphic{Comment=name,UniqueId=Guid.NewGuid(),Position=new ContractPosition{X=x,Y=20,Width=80,Height=30}};}
  static object[] Items(object value){return ((IEnumerable)value).Cast<object>().ToArray();}
  static Dictionary<string,object> Snapshot(Dictionary<string,object> request,ContractView view,ContractPage page){return (Dictionary<string,object>)Invoke("DrawingSnapshot",request,view,page);}
+ static void TestSummaryAndPaging(){
+  var page=new ContractPage{UniqueId=Guid.NewGuid(),Name="统计页",Type="Common",Id=29000,Width=800,Height=480,
+   Graphicses=new List<ContractGraphic>{Graphic("A",1),Graphic(" ",2),Graphic("A",3),Graphic("a",4),Graphic(" ",5),Graphic("A",900)}};
+  var view=new ContractView{IsDirty=true};
+  var handles=(IDictionary)Host.GetField("refs",BindingFlags.Static|BindingFlags.NonPublic).GetValue(null);
+  int before=handles.Count;
+  ContractGraphic.PositionReads=0;
+  var summary=(Dictionary<string,object>)Invoke("DrawingSummary",view,page);
+  Check(handles.Count==before&&ContractGraphic.PositionReads==0,"Summary must not create handles or read geometry");
+  Check(summary.Count==4&&(int)summary["duplicate_name_count"]==2&&(int)summary["total_count"]==6&&(bool)summary["dirty"],"Summary must count distinct duplicate names, including whitespace, with ordinal matching");
+  var first=Snapshot(D("limit",1),view,page);
+  var info=(Dictionary<string,object>)summary["page"];
+  var expected=(Dictionary<string,object>)first["page"];
+  Check(info.Count==expected.Count&&info.All(x=>Object.Equals(x.Value,expected[x.Key]))&&new[]{"total_count","duplicate_name_count","dirty"}.All(k=>Object.Equals(first[k],summary[k])),"Summary fields must match an unfiltered snapshot");
+  Check(ContractGraphic.PositionReads==1,"A one-item page must only read one set of bounds");
+  var filtered=Snapshot(D("names",new object[]{"A","a"},"name_prefix","A","types",new object[]{"ContractGraphic"},"offset",1,"limit",1),view,page);
+  var row=(Dictionary<string,object>)Items(filtered["items"])[0];
+  Check(ContractGraphic.PositionReads==2&&(int)row["index"]==2&&(int)filtered["matched_count"]==3&&(int)filtered["next_offset"]==2,"Filter intersection and pagination must preserve indexes and limit geometry reads");
+  Check((int)filtered["duplicate_name_count"]==1&&Items(filtered["missing_names"]).SequenceEqual(new object[]{"a"}),"Name diagnostics must use all filtered matches");
+  var empty=Snapshot(D("types",new object[]{"UnknownType"}),view,page);
+  Check((int)empty["matched_count"]==0&&ContractGraphic.PositionReads==2,"No geometry reads on an empty filter");
+  ContractGraphic.PositionReads=0;
+  var audit=(Dictionary<string,object>)Snapshot(D("limit",1,"names",new object[]{"a"},"audit",true),view,page)["audit"];
+  Check(ContractGraphic.PositionReads==6&&(int)audit["duplicate_name_count"]==1&&(int)audit["out_of_bounds_count"]==1&&(int)audit["unnamed_count"]==2,"A filtered audit must inspect the full page exactly once and ignore blank duplicate names");
+  Invoke("ClearScopeHandles",view);
+ }
+ static Dictionary<string,object>[] Overlaps(ContractPage page,ContractView view){
+  var audit=(Dictionary<string,object>)Snapshot(D("audit_overlaps",true,"limit",1),view,page)["audit"];
+  return Items(audit["overlaps"]).Cast<Dictionary<string,object>>().ToArray();
+ }
+ static void TestOverlapAudit(){
+  var view=new ContractView();
+  var a=Graphic("a",0);var b=Graphic("b",0);
+  var page=new ContractPage{UniqueId=Guid.NewGuid(),Name="体检页",Type="Basic",Width=800,Height=480,Graphicses=new List<ContractGraphic>{a,b}};
+  b.Position.X=79.5;
+  Check(Overlaps(page,view).Length==0,"Exactly half a pixel of horizontal overlap must be ignored");
+  b.Position.X=79.499;b.Position.Y=49.5;
+  Check(Overlaps(page,view).Length==0,"Exactly half a pixel of vertical overlap must be ignored");
+  b.Position.Y=49.499;
+  var hit=Overlaps(page,view).Single();var intersection=(Dictionary<string,object>)hit["intersection"];
+  Check(Math.Abs((double)intersection["width"]-.501)<1e-10&&Math.Abs((double)intersection["height"]-.501)<1e-10,"Above-threshold subpixel overlaps must preserve exact bounds");
+  b.Position.X=10;b.Position.Y=22;b.Position.Width=20;b.Position.Height=20;
+  Check(Overlaps(page,view).Length==0,"A fully contained label is not an overlap");
+  page.Graphicses.Reverse();
+  Check(Overlaps(page,view).Length==0,"Containment must work in either order");
+  b.Position.Width=0;b.Position.Y=15;
+  Check(Overlaps(page,view).Length==0,"Zero-width graphics must be ignored");
+  // 13 个部分相交的图元穿插于互不相交的图元中；预期返回集合顺序中的前 50 对。
+  page.Graphicses=Enumerable.Range(0,117).Select(i=>Graphic("item"+i,i%9==0?i/9:100+100*i)).ToList();
+  page.Graphicses[16].Position.X=Double.NaN; // 未初始化的无关图元不应掩盖同组内的重叠。
+  var expected=(from i in Enumerable.Range(0,13) from j in Enumerable.Range(i+1,12-i) select Tuple.Create(i*9,j*9)).Take(50);
+  var pairs=Overlaps(page,view);
+  Check(pairs.Length==50&&pairs.Select(x=>Tuple.Create((int)x["a_index"],(int)x["b_index"])).SequenceEqual(expected),"The first 50 overlap pairs must retain original order across block boundaries");
+  Check(pairs.All(x=>(string)x["a"]=="item"+x["a_index"]&&(string)x["b"]=="item"+x["b_index"]),"Overlap indexes and names must agree");
+  Invoke("ClearScopeHandles",view);
+ }
+ static void TestBatchInsertionChecks(){
+  object old=new String('x',1),added=new String('x',1),other=new String('x',1);
+  var original=new[]{old};var inserted=new[]{added,other};
+  var indexes=(Dictionary<object,int>)Invoke("CheckBatchInsertion",original,new[]{other,old,added},inserted);
+  Check(indexes.Count==2&&indexes[added]==2&&indexes[other]==0,"Insertion must distinguish equal instances and report native order");
+  Reject(()=>Invoke("CheckBatchInsertion",original,new[]{other,added},inserted),"Missing original entry");
+  Reject(()=>Invoke("CheckBatchInsertion",original,new[]{other,new object(),added},inserted),"Replaced original entry");
+  Reject(()=>Invoke("CheckBatchInsertion",original,new[]{old,added,added},inserted),"Duplicated inserted entry");
+  Reject(()=>Invoke("CheckBatchInsertion",original,new[]{old,added,new object()},inserted),"Unexpected replacement for a new model");
+  Reject(()=>Invoke("CheckBatchInsertion",original,new[]{old,added,other},new[]{added,added}),"Duplicate expected model");
+ }
  static void TestComponentIds(){
   var widgetType=Host.GetNestedType("BatchWidget",BindingFlags.NonPublic);var draftType=Host.GetNestedType("DrawingDraft",BindingFlags.NonPublic);
   var widgets=(IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(widgetType));
@@ -123,6 +193,9 @@ public static class DrawingContractsHarness {
    Host.GetField("workspace",BindingFlags.Static|BindingFlags.NonPublic).SetValue(null,root);
    TestComponentIds();
    TestTextLanguages();
+   TestSummaryAndPaging();
+   TestOverlapAudit();
+   TestBatchInsertionChecks();
    var page=new ContractPage{UniqueId=Guid.NewGuid(),Name="测试页",Type="Basic",Id=1,Width=800,Height=480,ConfigFileName=Path.Combine(root,"contract-page.xml"),Graphicses=new List<ContractGraphic>()};
    var view=new ContractView();
    page.Graphicses.AddRange(new[]{Graphic("same",1),Graphic("middle",2),Graphic("same",3),Graphic("last",4)});

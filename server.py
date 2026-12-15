@@ -5,6 +5,7 @@ import argparse
 import base64
 from collections import deque
 from contextlib import contextmanager
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -31,6 +32,21 @@ API_VERSION = '1.1.0-rc'
 NAMESPACE = '{http://schemas.flexem.com/fs/model/1}'
 SUPPORTED_PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 DEFAULT_BIN = Path(r'C:\Program Files (x86)\Flexem\FStudio 3.x\Bin')
+
+
+_json = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+
+
+@lru_cache(maxsize=256)
+def _template_size(path, mtime_ns, size, ctime_ns):
+    """只缓存安装模板的不可变尺寸，文件变动后重新解压。"""
+    with zipfile.ZipFile(path, metadata_encoding='gbk') as archive:
+        for name in archive.namelist():
+            if name.startswith('HMI/Frame/Basic/') and name.endswith('.wcfg'):
+                root = ET.fromstring(archive.read(name))
+                if root.findtext(NAMESPACE + 'Id') == '1':
+                    return int(root.findtext(NAMESPACE + 'Width')), int(root.findtext(NAMESPACE + 'Height'))
+    return None
 
 
 def schema(props=None, required=()):
@@ -410,12 +426,25 @@ for _extra_tool in [
 
 def validate(value, spec, at='arguments'):
     """按工具 schema 校验参数；不匹配时抛出带字段路径和合法范围的 ValueError。"""
+    if not spec:
+        return
     typ = spec.get('type')
-    good = {'object': isinstance(value, dict), 'array': isinstance(value, list),
-            'string': isinstance(value, str), 'integer': type(value) is int,
-            'number': type(value) is int or (type(value) is float and math.isfinite(value)),
-            'boolean': type(value) is bool}
-    if typ and not good[typ]:
+    # 批量声明会逐字段校验，只检查当前类型。bool 不是本协议中的数字。
+    if typ == 'number':
+        valid = type(value) is int or (type(value) is float and math.isfinite(value))
+    elif typ == 'integer':
+        valid = type(value) is int
+    elif typ == 'boolean':
+        valid = type(value) is bool
+    elif typ == 'string':
+        valid = isinstance(value, str)
+    elif typ == 'object':
+        valid = isinstance(value, dict)
+    elif typ == 'array':
+        valid = isinstance(value, list)
+    else:
+        valid = typ is None
+    if not valid:
         raise ValueError(f'{at}: expected {typ}, got {type(value).__name__}')
     if 'enum' in spec and value not in spec['enum']:
         raise ValueError(f'{at}: value {value!r} is not supported; expected one of {spec["enum"]}')
@@ -423,31 +452,31 @@ def validate(value, spec, at='arguments'):
         min_p, max_p = spec.get('minProperties', 0), spec.get('maxProperties', 1000000)
         if not min_p <= len(value) <= max_p:
             raise ValueError(f'{at}: object property count {len(value)} outside allowed range [{min_p}, {max_p}]')
-        for key in spec.get('required', []):
+        for key in spec.get('required', ()):
             if key not in value: raise ValueError(f'{at}.{key}: required')
         properties = spec.get('properties', {})
         additional = spec.get('additionalProperties', True)
-        extra = set(value) - set(properties)
-        if extra and additional is False:
+        if additional is False and not value.keys() <= properties.keys():
+            extra = value.keys() - properties.keys()
             raise ValueError(f'{at}: unknown fields {sorted(extra)}; allowed {sorted(properties)}')
         for key, item in value.items():
             if key in properties:
                 validate(item, properties[key], at + '.' + key)
             elif isinstance(additional, dict):
                 validate(item, additional, at + '.' + key)
-    if typ == 'array':
+    elif typ == 'array':
         min_i, max_i = spec.get('minItems', 0), spec.get('maxItems', 1000000)
         if not min_i <= len(value) <= max_i:
             raise ValueError(f'{at}: array length {len(value)} outside allowed range [{min_i}, {max_i}]')
         if 'items' in spec:
             for i, item in enumerate(value): validate(item, spec['items'], f'{at}[{i}]')
-    if typ == 'string':
+    elif typ == 'string':
         min_l, max_l = spec.get('minLength', 0), spec.get('maxLength', 1000000)
         if not min_l <= len(value) <= max_l:
             raise ValueError(f'{at}: string length {len(value)} outside allowed range [{min_l}, {max_l}]')
         if 'pattern' in spec and not re.fullmatch(spec['pattern'], value):
             raise ValueError(f'{at}: invalid format (must match {spec["pattern"]})')
-    if typ in ('number', 'integer'):
+    elif typ in ('number', 'integer'):
         lo, hi = spec.get('minimum', -math.inf), spec.get('maximum', math.inf)
         if not lo <= value <= hi:
             raise ValueError(f'{at}: value {value} outside allowed range [{lo}, {hi}]')
@@ -494,7 +523,7 @@ class NativeBridge:
         with self._lock:
             self._ensure_started()
             try:
-                self.proc.stdin.write(json.dumps({'op': op, 'args': args}, ensure_ascii=False, allow_nan=False) + '\n')
+                self.proc.stdin.write(_json({'op': op, 'args': args}) + '\n')
                 self.proc.stdin.flush()
             except OSError as exc:
                 self.close()
@@ -689,6 +718,7 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.bin = bin_dir.resolve()
         self.templates = self.bin.parent / 'Template/HMI/zh'
+        self._page_ids = {}
         self.native = NativeBridge(self.bin)
         self.visible = VisibleHost(HERE/'artifacts/visible-host/endpoint.json')
         self.builds = IsolatedBuildManager(HERE,self.workspace,self.bin)
@@ -728,15 +758,22 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
 
     def list_models(self):
         models = []
-        for tpl in sorted(self.templates.glob('F[0-9]*.tpl')):
+        try:
+            with os.scandir(self.templates) as entries:
+                templates = sorted((entry for entry in entries if re.fullmatch(r'F[0-9].*\.tpl', entry.name, re.I)),
+                                   key=lambda entry: entry.name.casefold())
+        except FileNotFoundError:
+            return {'models': []}
+        for tpl in templates:
             try:
-                with zipfile.ZipFile(tpl, metadata_encoding='gbk') as z:
-                    for n in z.namelist():
-                        if n.startswith('HMI/Frame/Basic/') and n.endswith('.wcfg'):
-                            r = ET.fromstring(z.read(n))
-                            if r.findtext(NAMESPACE+'Id') == '1':
-                                models.append({'model': tpl.stem, 'width': int(r.findtext(NAMESPACE+'Width')), 'height': int(r.findtext(NAMESPACE+'Height'))}); break
-            except (zipfile.BadZipFile, ET.ParseError, UnicodeError, ValueError): continue
+                if not tpl.is_file():
+                    continue
+                stat = tpl.stat()
+                dims = _template_size(tpl.path, stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+                if dims:
+                    models.append({'model': Path(tpl.name).stem, 'width': dims[0], 'height': dims[1]})
+            except (FileNotFoundError, zipfile.BadZipFile, ET.ParseError, UnicodeError, ValueError, TypeError):
+                continue
         return {'models': models}
 
     def _device_info(self, project):
@@ -744,16 +781,32 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         devices = {e.text for e in r.iter(NAMESPACE+'DeviceId') if e.text}
         return r.findtext(NAMESPACE+'DeviceId'), devices, r.findtext(NAMESPACE+'Name')
 
-    def page_files(self, project):
-        result = []
+    def _page_id(self, file):
+        """按内容复用页号，即使同大小文件保留原始时间戳也能识别变动。"""
+        if file.stat().st_size > 8 * 1024 * 1024:
+            return int(ET.parse(file).getroot().findtext(NAMESPACE + 'Id', '0'))
+        data = file.read_bytes()
+        digest = hashlib.sha256(data).digest()
+        if digest not in self._page_ids:
+            page_id = int(ET.fromstring(data).findtext(NAMESPACE + 'Id', '0'))
+            if len(self._page_ids) >= 1024:
+                self._page_ids.pop(next(iter(self._page_ids)))
+            self._page_ids[digest] = page_id
+        return self._page_ids[digest]
+
+    def _page_entries(self, project):
+        """全目录检查重复 ID，缓存只存摘要和页号。"""
         for file in sorted(self.inside(project / 'HMI/Frame/Basic').glob('*.wcfg')):
             file = self.inside(file)
-            r = ET.parse(file).getroot()
-            if 0 < int(r.findtext(NAMESPACE+'Id', '0')) < 29000: result.append(file)
-        return result
+            page_id = self._page_id(file)
+            if 0 < page_id < 29000:
+                yield file, page_id
+
+    def page_files(self, project):
+        return [file for file, _ in self._page_entries(project)]
 
     def find_page(self, project, page_id):
-        matches = [p for p in self.page_files(project) if int(ET.parse(p).getroot().findtext(NAMESPACE+'Id')) == page_id]
+        matches = [file for file, current in self._page_entries(project) if current == page_id]
         if len(matches) != 1: raise ValueError(f'Expected one page for ID {page_id}; found {len(matches)}')
         return matches[0]
 
@@ -804,7 +857,10 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
     def list_pages(self, project):
         folder = self.project(project); pages = []
         for file in self.page_files(folder):
-            p = self.native.call('read_page', path=str(file)); p.pop('widgets'); p['file'] = str(file); pages.append(p)
+            p = self.native.call('read_page', path=str(file), include_widgets=False)
+            p.pop('widgets', None)  # 旧版桥接仍会返回控件。
+            p['file'] = str(file)
+            pages.append(p)
         return {'pages': pages, 'scope': 'application_pages'}
 
     def add_page(self, project, name):
@@ -843,7 +899,7 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         folder = self.project(project)
         with self.lock(folder):
             path = self.find_page(folder, page_id); before = path.read_bytes()
-            page = self.native.call('read_page', path=str(path))
+            page = self.native.call('read_page', path=str(path), include_widgets=False)
             specs = self._widgets(widgets, page, folder)
             temp = self.inside(path.with_suffix('.'+uuid.uuid4().hex+'.mcp-staging'))
             try:
@@ -977,10 +1033,15 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
             'workspace_match': bool(host_ws) and Path(host_ws).resolve() == self.workspace,
             'features': health.get('features', []),
         }
+        combined = 'session_summary' in overview['host']['features']
         try:
-            state = self.visible.read('state')
+            state = self.visible.read('session_summary' if combined else 'state')
         except RuntimeError as exc:
             overview['host_note'] = str(exc)
+            return overview
+        if isinstance(state, dict) and state.get('job_id') and state.get('status') in ('queued', 'running'):
+            overview.update(job_id=state['job_id'], status=state['status'],
+                            host_note='查询尚未完成，请用 fstudio_visible_job 续查此 job_id。')
             return overview
         project_file = state.get('project') if isinstance(state, dict) else None
         if not project_file:
@@ -992,18 +1053,23 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         except Exception as exc:
             active['device_parse_error'] = str(exc)
         overview['active_project'] = active
+        if combined:
+            for key in ('pages_error', 'canvas_error'):
+                if key in state:
+                    overview[key] = state[key]
         try:
-            pages_info = self.visible.read('pages_list')
-            pages = pages_info.get('pages', []) if isinstance(pages_info, dict) else []
-            overview['pages_summary'] = [
-                {'uuid': p.get('uuid'), 'id': p.get('id'), 'name': p.get('name'), 'type': p.get('type'),
-                 'width': p.get('width'), 'height': p.get('height'), 'opened': p.get('opened'), 'dirty': p.get('dirty')}
-                for p in pages if p.get('type') in ('Basic', 'Public') and int(p.get('id', 0)) < 29000
-            ]
+            pages_info = state if combined else self.visible.read('pages_list')
+            pages = pages_info.get('pages') if isinstance(pages_info, dict) else None
+            if pages is not None:
+                overview['pages_summary'] = [
+                    {'uuid': p.get('uuid'), 'id': p.get('id'), 'name': p.get('name'), 'type': p.get('type'),
+                     'width': p.get('width'), 'height': p.get('height'), 'opened': p.get('opened'), 'dirty': p.get('dirty')}
+                    for p in pages if p.get('type') in ('Basic', 'Public') and int(p.get('id', 0)) < 29000
+                ]
         except RuntimeError:
             pass
         try:
-            snap = self.visible.read('drawing_snapshot', limit=1)
+            snap = state.get('canvas') if combined else self.visible.read('drawing_snapshot', limit=1)
             if isinstance(snap, dict) and 'page' in snap:
                 overview['active_canvas'] = {
                     'page': snap['page'],
@@ -1395,8 +1461,10 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         """一键保存当前工程并隔离编译至终态，减少 save + build_start + build_status 往返。"""
         save_job = self.visible.request('save_project')
         saved = self._wait_job(save_job, timeout=60)
-        state = self.visible.read('state')
-        project = (saved.get('project') if isinstance(saved, dict) else None) or (state.get('project') if isinstance(state, dict) else None)
+        project = saved.get('project') if isinstance(saved, dict) else None
+        if not project:
+            state = self.visible.read('state')
+            project = state.get('project') if isinstance(state, dict) else None
         if not project:
             raise RuntimeError('No active project; cannot start build')
         started = self.builds.start(project)
@@ -1693,10 +1761,46 @@ if (-not $taskRuntime.CloseMainWindow()) { throw 'The verified preview has no no
         return getattr(self, name.removeprefix('fstudio_'))(**args)
 
 
-def serve(service):
+TOOL_PROFILES = {
+    'full': None,
+    'canvas': frozenset("""
+        session_overview visible_start visible_job visible_create_project visible_open_project
+        visible_close_project visible_save list_models pages_list page_create page_open
+        public_page_open page_set_background drawing_tools canvas_snapshot canvas_create_many
+        canvas_layout canvas_duplicate canvas_reorder canvas_remove_many canvas_render
+        model_get_many model_set_many model_apply_many save_and_build build_status build_cancel
+        simulate_compiled simulator_capture simulator_close simulator_helper_close
+    """.split()),
+    'offline': frozenset("""
+        health list_models create_project list_pages read_page add_page upsert_widgets
+        validate_project catalog type_schema list_documents read_document patch_document clone_widget
+    """.split()),
+}
+
+
+def _call_result(data, result_format):
+    # 文本内容和结构化结果来自同一次编码。所有动态片段都由 JSON 编码器产生。
+    encoded = _json(data)
+    content = '{"content":[{"type":"text","text":' + _json(encoded) + '}],"isError":false'
+    if result_format == 'both':
+        content += ',"structuredContent":' + encoded
+    return content + '}'
+
+
+def serve(service, *, tool_profile='full', result_format='both'):
+    profile = TOOL_PROFILES[tool_profile]
+    available = BY_NAME if profile is None else {
+        name: spec for name, spec in BY_NAME.items() if name.removeprefix('fstudio_') in profile
+    }
+    listing = None
     initialized = False; ready = False
     def send(obj):
-        sys.stdout.write(json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))+'\n'); sys.stdout.flush()
+        sys.stdout.write(_json(obj) + '\n')
+        sys.stdout.flush()
+
+    def send_result(request_id, encoded):
+        sys.stdout.write('{"jsonrpc":"2.0","id":' + _json(request_id) + ',"result":' + encoded + '}\n')
+        sys.stdout.flush()
     for raw in sys.stdin:
         request_id = None
         try:
@@ -1722,18 +1826,28 @@ def serve(service):
                           'capabilities': {'tools': {'listChanged':False}},
                           'serverInfo': {'name':'fstudio-dll-mcp','version':API_VERSION},
                           'instructions':'开场先调 fstudio_session_overview 看清工程/页面/串口/网口设备/宿主状态；未启动时用 fstudio_visible_start(wait_seconds=15) 一次等就绪。指示灯与开关同用 SwitchTool（指示灯设 tool_properties.IsIndicator=true），批量可用 fstudio_canvas_create_many（单批最多 80 控件/30 预设，支持一键内联 switch_labels/colors/indicator、bit/window/word_switch、local/rtu/tcp 地址）。排查遮挡用 fstudio_canvas_reorder，批量对齐/等距/平移用 fstudio_canvas_layout，同页批量复制控件用 fstudio_canvas_duplicate，页面改底色用 fstudio_page_set_background，一次回读兼布局体检用 fstudio_canvas_snapshot(audit=true, audit_overlaps=true)。构建验证优先用 fstudio_save_and_build(wait_seconds=30) 一步保存并编译。若慢操作返回 job_id，用 fstudio_visible_job(job_id, wait_seconds=15) 续查。'}
+                if tool_profile == 'offline':
+                    result['instructions'] = '离线模式。先用 fstudio_health 和 fstudio_list_models 检查环境。修改工程文件前请关闭目标工程，完成后用 fstudio_validate_project 做结构检查。'
+                elif tool_profile == 'canvas':
+                    result['instructions'] = '当前仅启用常用绘图和构建工具。' + result['instructions']
             elif method == 'ping': result = {}
             elif not ready: raise ValueError('Initialize and send notifications/initialized first')
-            elif method == 'tools/list': result = {'tools': TOOLS}
+            elif method == 'tools/list':
+                if listing is None:
+                    listing = _json({'tools': list(available.values())})
+                send_result(request_id, listing)
+                continue
             elif method == 'tools/call':
                 name = params.get('name'); args = params.get('arguments', {})
-                if not isinstance(name, str) or name not in BY_NAME: raise ValueError('Unknown tool')
-                validate(args, BY_NAME[name]['inputSchema'])
+                if not isinstance(name, str) or name not in available: raise ValueError('Unknown tool')
+                validate(args, available[name]['inputSchema'])
                 try:
-                    data = service.call(name, args)
-                    result = {'content':[{'type':'text','text':json.dumps(data, ensure_ascii=False, allow_nan=False)}], 'structuredContent':data, 'isError':False}
+                    encoded = _call_result(service.call(name, args), result_format)
                 except Exception as e:
                     result = {'content':[{'type':'text','text':str(e)}], 'isError':True}
+                else:
+                    send_result(request_id, encoded)
+                    continue
             else:
                 send({'jsonrpc':'2.0','id':request_id,'error':{'code':-32601,'message':'Method not found'}}); continue
             send({'jsonrpc':'2.0','id':request_id,'result':result})
@@ -1747,11 +1861,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--workspace', type=Path, default=HERE/'projects')
     parser.add_argument('--fstudio-bin', type=Path, default=DEFAULT_BIN)
+    parser.add_argument('--tool-profile', choices=TOOL_PROFILES, default='full',
+                        help='Limit tools listed and callable for this session (default: full)')
+    parser.add_argument('--result-format', choices=('both', 'text'), default='both',
+                        help='Return text and structuredContent (default), or JSON text only')
     args = parser.parse_args()
     if hasattr(sys.stdin, 'reconfigure'): sys.stdin.reconfigure(encoding='utf-8')
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
     service = FStudio(args.workspace, args.fstudio_bin)
-    try: serve(service)
+    try: serve(service, tool_profile=args.tool_profile, result_format=args.result_format)
     finally:
         service.visible.close()
         service.native.close()

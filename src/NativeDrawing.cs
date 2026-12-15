@@ -1296,15 +1296,27 @@ namespace FStudioMcp {
     "dirty",Member(view,"IsDirty"),"native_undo_transaction",true,"persistence","save_project_to_persist","runtime","not_executed");
   }
 
+  // 只在 UI 线程访问。逐程序集复用类型表，后加载的插件可立即被枚举。
+  static readonly Dictionary<Assembly,Type[]> drawingToolTypes=new Dictionary<Assembly,Type[]>();
+  static Type[] DrawingToolsIn(Assembly assembly){
+   Type[] types;if(drawingToolTypes.TryGetValue(assembly,out types))return types;
+   var name=assembly.GetName().Name;
+   if(!name.StartsWith("Flexem.")&&!name.StartsWith("FStudio."))return drawingToolTypes[assembly]=Type.EmptyTypes;
+   bool cacheable=!assembly.IsDynamic;
+   try{types=assembly.GetTypes();}
+   catch(ReflectionTypeLoadException e){types=e.Types;cacheable=false;}
+   var tools=types.Where(t=>t!=null&&t.Namespace=="Flexem.Studio.GraphicsDesigner.Tools"&&t.IsPublic&&!t.IsAbstract&&
+    !t.ContainsGenericParameters&&t.Name.EndsWith("Tool")&&t.GetConstructor(Type.EmptyTypes)!=null).ToArray();
+   if(cacheable)drawingToolTypes[assembly]=tools;
+   return tools;
+  }
   /// <summary>列出当前进程已加载的原生绘图工具、公开标量工具属性与验证基线状态。</summary>
   static object ListDrawingTools(Dictionary<string,object>a){
    string query=a.ContainsKey("query")&&a["query"] is string?((string)a["query"]).Trim():"";
    var rejected=new HashSet<string>(new[]{"CameraTool","DataTransmissionTool","PipeTool","SliderTool","StopWatchTool","StreamingMediaTool","TimePieceTool","TimerTool"},StringComparer.Ordinal);
    var list=new List<Dictionary<string,object>>();
-   foreach(var assembly in AppDomain.CurrentDomain.GetAssemblies().Where(x=>x.GetName().Name.StartsWith("Flexem.")||x.GetName().Name.StartsWith("FStudio."))){
-    Type[] types;try{types=assembly.GetTypes();}catch(ReflectionTypeLoadException e){types=e.Types.Where(x=>x!=null).ToArray();}
-    foreach(var t in types){
-     if(t.Namespace!="Flexem.Studio.GraphicsDesigner.Tools"||!t.IsPublic||t.IsAbstract||t.ContainsGenericParameters||!t.Name.EndsWith("Tool")||t.GetConstructor(Type.EmptyTypes)==null)continue;
+   foreach(var assembly in AppDomain.CurrentDomain.GetAssemblies()){
+    foreach(var t in DrawingToolsIn(assembly)){
      if(query.Length>0&&t.Name.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0&&t.FullName.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
      string status=t.Name=="WindowSelectorTool"?"guarded_unsupported":t.Name=="WebCameraTool"?"not_passed":rejected.Contains(t.Name)?"compiler_rejected":"supported";
      var props=t.GetProperties(BindingFlags.Public|BindingFlags.Instance)

@@ -200,7 +200,7 @@ public static class ExtendedHostContractCheck {
  public static int Main(string[] args) {
   var host = Assembly.LoadFrom(Path.GetFullPath(args[0])).GetType("FStudioMcp.VisibleHost", true);
   var ro = host.GetMethod("IsReadOnly", BindingFlags.Static | BindingFlags.NonPublic);
-  foreach (string op in new[] { "port_list", "textlib_list", "label_list", "macro_list", "macro_get", "alarm_list" }) {
+  foreach (string op in new[] { "session_summary", "port_list", "textlib_list", "label_list", "macro_list", "macro_get", "alarm_list" }) {
    if (!(bool)ro.Invoke(null, new object[] { op })) throw new InvalidOperationException("Expected read-only: " + op);
   }
   foreach (string op in new[] { "port_add_modbus_tcp", "textlib_add", "label_add", "macro_add", "alarm_add", "page_configure_popup" }) {
@@ -209,7 +209,7 @@ public static class ExtendedHostContractCheck {
   var handle = host.GetMethod("Handle", BindingFlags.Static | BindingFlags.NonPublic);
   var health = (Dictionary<string, object>)handle.Invoke(null, new object[] { new Dictionary<string, object> { { "op", "health" } } });
   var features = (string[])health["features"];
-  foreach (string f in new[] { "drawing_configure_modbus_tcp_address", "drawing_configure_window_switch", "drawing_configure_word_switch", "drawing_reorder_graphic", "page_configure_popup", "port_management", "textlib_crud", "label_crud", "macro_crud", "alarm_crud" }) {
+  foreach (string f in new[] { "session_summary", "drawing_configure_modbus_tcp_address", "drawing_configure_window_switch", "drawing_configure_word_switch", "drawing_reorder_graphic", "page_configure_popup", "port_management", "textlib_crud", "label_crud", "macro_crud", "alarm_crud" }) {
    if (!features.Contains(f)) throw new InvalidOperationException("Missing host feature: " + f);
   }
   Console.WriteLine("PASS extended host contracts");

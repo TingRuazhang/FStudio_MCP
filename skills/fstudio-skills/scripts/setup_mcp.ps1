@@ -10,12 +10,18 @@ Python 3.11 或更高版本解释器的完整路径。
 本机已合法安装的 FStudio 3 根目录。
 .PARAMETER Workspace
 MCP 可操作的工程工作区；默认使用包内 mcp/projects，建议为工程选择较短路径。
+.PARAMETER ToolProfile
+工具集可选 full、canvas 或 offline。默认 full 提供全部工具。
+.PARAMETER ResultFormat
+默认 both 返回文本和结构化结果。仅消费 JSON 文本的客户端可选 text。
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$PythonExecutable,
     [string]$FStudioRoot='C:\Program Files (x86)\Flexem\FStudio 3.x',
-    [string]$Workspace
+    [string]$Workspace,
+    [ValidateSet('full','canvas','offline')][string]$ToolProfile='full',
+    [ValidateSet('both','text')][string]$ResultFormat='both'
 )
 $ErrorActionPreference='Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7 -or -not [Environment]::Is64BitProcess) {
@@ -42,7 +48,10 @@ New-Item -ItemType Directory -Path $taskWorkspace -Force | Out-Null
 @{workspace=$taskWorkspace;state_directory=(Join-Path $taskMcpRoot 'artifacts\visible-host')} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskMcpRoot 'artifacts\visible-addin\host-settings.json') -Encoding utf8
 $taskConfig=Join-Path $taskMcpRoot 'mcp.local.json'
-@{mcpServers=@{fstudio=@{command=$PythonExecutable;args=@((Join-Path $taskMcpRoot 'server.py'),'--workspace',$taskWorkspace,'--fstudio-bin',$taskBin)}}} |
+$taskArgs=@((Join-Path $taskMcpRoot 'server.py'),'--workspace',$taskWorkspace,'--fstudio-bin',$taskBin)
+if ($ToolProfile -ne 'full') { $taskArgs+=@('--tool-profile',$ToolProfile.ToLowerInvariant()) }
+if ($ResultFormat -ne 'both') { $taskArgs+=@('--result-format',$ResultFormat.ToLowerInvariant()) }
+@{mcpServers=@{fstudio=@{command=$PythonExecutable;args=$taskArgs}}} |
     ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $taskConfig -Encoding utf8
 Write-Output "已构建内置 MCP。客户端配置片段：$taskConfig"
 Write-Output '将此 stdio 配置接入你的 AI 客户端；若已有同名连接，应更新原连接，避免重复注册。'

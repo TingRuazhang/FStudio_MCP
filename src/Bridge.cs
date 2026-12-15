@@ -69,10 +69,13 @@ internal static partial class Bridge
     {
         return p == null ? null : Obj("x", Value(p, "X"), "y", Value(p, "Y"), "width", Value(p, "Width"), "height", Value(p, "Height"));
     }
-    static object Summarize(object page)
+    static object Summarize(object page, bool includeWidgets = true)
     {
-        var all = new List<object>();
         var widgets = Value(page, "Graphicses") as IList;
+        var result = Obj("id", Value(page, "Id"), "uuid", Value(page, "UniqueId").ToString(), "name", Value(page, "Name"),
+            "width", Value(page, "Width"), "height", Value(page, "Height"), "component_count", widgets == null ? 0 : widgets.Count);
+        if (!includeWidgets) return result;
+        var all = new List<object>();
         if (widgets != null) foreach (var g in widgets)
         {
             var d = Obj("id", Value(g, "UniqueId").ToString(), "name", Value(g, "GraphicsName"), "type", g.GetType().Name,
@@ -84,8 +87,8 @@ internal static partial class Bridge
             if (g.GetType().Name == "NumericCharInfoDto") d["decimals"] = PathValue(g, "NumericSetingData.DecimalValue");
             all.Add(d);
         }
-        return Obj("id", Value(page, "Id"), "uuid", Value(page, "UniqueId").ToString(), "name", Value(page, "Name"),
-            "width", Value(page, "Width"), "height", Value(page, "Height"), "component_count", all.Count, "widgets", all.ToArray());
+        result["widgets"] = all.ToArray();
+        return result;
     }
     static void SetPosition(object p, Dictionary<string, object> spec)
     {
@@ -147,23 +150,34 @@ internal static partial class Bridge
             ((IList)Child(page, "Graphicses")).Clear(); ((IList)Child(page, "Actions")).Clear();
         }
         var widgets = (IList)Child(page, "Graphicses");
+        // 每批只扫描一次现有控件。仅当请求命中歧义名称时拒绝，其他名称仍可编辑。
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        int maxZ = widgets.Count == 0 ? 0 : Int32.MinValue;
+        for (int i = 0; i < widgets.Count; i++)
+        {
+            string key = Convert.ToString(Value(widgets[i], "GraphicsName"));
+            positions[key] = positions.ContainsKey(key) ? -1 : i;
+            maxZ = Math.Max(maxZ, Convert.ToInt32(Value(widgets[i], "ZIndex")));
+        }
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var edits = a.ContainsKey("widgets") ? (IEnumerable)a["widgets"] : new object[0];
         foreach (Dictionary<string, object> spec in edits)
         {
             var name = S(spec, "name"); if (!keys.Add(name)) throw new ArgumentException("Duplicate widget key in request: " + name);
-            var match = widgets.Cast<object>().Where(x => Convert.ToString(Value(x, "GraphicsName")) == name).ToArray();
-            if (match.Length > 1) throw new ArgumentException("Existing widget key is ambiguous: " + name);
-            var id = match.Length == 1 ? (Guid)Value(match[0], "UniqueId") : Guid.NewGuid();
-            var z = match.Length == 1 ? Convert.ToInt32(Value(match[0], "ZIndex")) : widgets.Cast<object>().Select(x => Convert.ToInt32(Value(x, "ZIndex"))).DefaultIfEmpty(0).Max() + 1;
-            var g = Widget(spec, id, z);
-            if (match.Length == 1) widgets[widgets.IndexOf(match[0])] = g; else widgets.Add(g);
+            int index;
+            if (positions.TryGetValue(name, out index))
+            {
+                if (index < 0) throw new ArgumentException("Existing widget key is ambiguous: " + name);
+                var previous = widgets[index];
+                widgets[index] = Widget(spec, (Guid)Value(previous, "UniqueId"), Convert.ToInt32(Value(previous, "ZIndex")));
+            }
+            else widgets.Add(Widget(spec, Guid.NewGuid(), checked(++maxZ)));
         }
         Write(S(a, "output"), page);
         var restored = Read(S(a, "output"));
-        var before = json.Serialize(Summarize(page)); var after = json.Serialize(Summarize(restored));
-        if (before != after) throw new InvalidDataException("Native roundtrip changed page content");
-        return Summarize(restored);
+        var result = Summarize(restored);
+        if (json.Serialize(Summarize(page)) != json.Serialize(result)) throw new InvalidDataException("Native roundtrip changed page content");
+        return result;
     }
     [STAThread]
     static int Main(string[] args)
@@ -189,7 +203,7 @@ internal static partial class Bridge
                     var a = req.ContainsKey("args") ? (Dictionary<string, object>)req["args"] : new Dictionary<string, object>();
                     object result;
                     if (op == "health") result = Obj("native_dll_loaded", true, "dto_version", dtos.GetName().Version.ToString(), "process_bits", IntPtr.Size * 8, "clr", Environment.Version.ToString(), "compiler_available", false);
-                    else if (op == "read_page") result = Summarize(Read(S(a, "path")));
+                    else if (op == "read_page") result = Summarize(Read(S(a, "path")), !a.ContainsKey("include_widgets") || (bool)a["include_widgets"]);
                     else if (op == "apply_page") result = Apply(a);
                     else if (op == "catalog") result = Catalog(a);
                     else if (op == "type_schema") result = TypeSchema(a);

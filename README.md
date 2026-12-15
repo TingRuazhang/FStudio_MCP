@@ -4,8 +4,8 @@
 
 通过 MCP（Model Context Protocol）把 AI 客户端（Antigravity、Codex、Claude Code 等）接到本机安装的 **FStudio 3**，用大白话描述需求，就能自动建工程、画页面、绑寄存器、保存、后台编译并截图预览。
 
-- **当前版本**：`V1.1.0 RC`（[前往 Release 下载技能与源码包](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc)）
-- **工具数量**：116 个 MCP 工具
+- **版本**　`main` 包含 [V1.1.0 RC](https://github.com/TingRuazhang/FStudio_MCP/releases/tag/v1.1.0-rc) 发布后的性能优化。要使用下文的精简模式，请从 `main` 构建。
+- **工具数量**　默认 116 个，日常绘图可选 31 个，离线文件操作可选 14 个
 - **开源协议**：[MIT 许可证](LICENSE)（允许商用、修改和分发，须保留版权声明）
 
 ---
@@ -89,6 +89,20 @@ cd C:\MCP\FStudio_MCP
 > - `command` 推荐填 Python 解释器的完整绝对路径，避免不同终端找不到 `python`。
 > - 如果自定义了 `--workspace`，请同步修改 `artifacts\visible-addin\host-settings.json` 里的 `workspace` 为同一路径，否则宿主会拒绝操作工作区之外的工程。
 
+#### 按任务减少上下文占用
+
+直接沿用原配置即可获得概览、快照、预设展开和文件读写优化。客户端每次会话需要加载整份工具清单时，可以在 `args` 数组末尾追加一组参数。
+
+| 适用任务 | 追加的参数 | 工具数 | 工具清单大小 |
+|---|---|---:|---:|
+| 综合开发、串口和网口配置、报警、宏脚本 | 默认 `--tool-profile full` | 116 | 67,969 B |
+| 原生建页、批量绘图、编辑、编译、预览 | `"--tool-profile", "canvas"` | 31 | 19,168 B |
+| 模板、已关闭工程的文件编辑、结构校验 | `"--tool-profile", "offline"` | 14 | 7,729 B |
+
+表中统计一次 `tools/list` 响应的 UTF-8 字节数，包含两位数请求 ID 和一个 LF。实际 token 数由客户端及模型决定。精简模式仅允许调用列出的工具。需要其他功能时恢复 `full` 并重连。
+
+如果客户端只读取 `content[0].text`，还可追加 `"--result-format", "text"`，只传一份完整 JSON 文本。依赖 `structuredContent` 的客户端请保留默认 `both`。两种格式均可交给 `check_layout.py`。更多测量和复现步骤见 [性能测试说明](docs/performance.md)。
+
 ### 第 3 步：安装配套技能 `Fstudio_skills`（强烈推荐）
 
 配套技能教 AI 怎么挑最省事的批量工具、怎么管公共页、怎么避开 FStudio 原生怪坑，并提供可直接套用的控件配方与布局体检脚本：
@@ -145,7 +159,7 @@ cd C:\MCP\FStudio_MCP
 
 ### 运行自动化回归测试
 
-不启动用户工程，直接验证协议分发、预设展开、参数边界、C# 模型访问（26 场景）、C# 绘图与预览契约（70 项）、布局体检脚本及独立技能包解压：
+请在含 `tests/` 的 Git 克隆中构建当前插件，再运行下列命令。测试覆盖协议分发、管道超时与断线、预设展开、文件缓存、C# 模型访问、绘图与预览契约、布局体检及独立技能包解压，不会打开用户工程。
 
 ```powershell
 python -m unittest discover -s tests -p 'test_*.py'
@@ -171,7 +185,7 @@ FStudio_MCP/
 ├── build.ps1 / install-visible-host.ps1  # 一键构建与本地插件部署脚本
 ├── skills/fstudio-skills/        # 配套通俗化技能文档、控件配方与 check_layout.py
 ├── package-skill.py              # 白名单打包 Fstudio_skills.zip
-├── tests/                        # 57 项自动化回归与 C# 契约测试
+├── tests/                        # 自动化回归、C# 契约与性能对照脚本
 ├── docs/                         # 技术专题说明文档
 └── mcp.example.json              # 客户端配置示例
 ```

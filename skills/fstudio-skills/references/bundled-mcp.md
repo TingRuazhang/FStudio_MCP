@@ -27,6 +27,10 @@
 
 ## 二、把 MCP 接到你的 AI 客户端
 
+如果 `server.py --help` 中包含 `--tool-profile`，可按任务选择工具集。默认 `full` 提供全部 116 个工具。只做页面绘制、批量编辑、保存编译和预览时，可在下方 `args` 数组末尾追加 `"--tool-profile", "canvas"`，启用 31 个工具。只处理已关闭工程的文件时用 `"--tool-profile", "offline"`，启用 14 个工具。切换工具集后重连 MCP。
+
+默认的 `both` 同时返回文本和结构化结果。仅消费 JSON 文本的客户端可追加 `"--result-format", "text"`。从新版一体包安装时也可直接给 `setup_mcp.ps1` 传 `-ToolProfile canvas -ResultFormat text`，生成对应的配置。
+
 ### Antigravity（全局配置）
 - **MCP 配置文件**：`~/.gemini/config/mcp_config.json`（保留里面已有的其他 MCP，新增 `fstudio` 一项）：
   ```json

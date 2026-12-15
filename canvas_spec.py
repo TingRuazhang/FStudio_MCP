@@ -12,13 +12,16 @@ TOOL_NAMESPACE = 'Flexem.Studio.GraphicsDesigner.Tools.'
 _SHORT_TOOL_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*Tool$')
 _UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 _ARGB_RE = re.compile(r'^#[0-9A-Fa-f]{8}$')
-ALLOWED_PRESET_KEYS = frozenset({
-    'tool', 'tool_properties', 'properties',
-    'local_addresses', 'modbus_rtu_addresses', 'modbus_tcp_addresses',
-    'numeric_zoom', 'numeric_limits',
+_JSON_SCALARS = frozenset((type(None), bool, int, float, str))
+_OBJECT_FIELDS = (
+    'tool_properties', 'text_style', 'numeric_zoom', 'numeric_limits',
     'bit_switch', 'switch_action', 'window_switch', 'word_switch',
-    'switch_labels', 'switch_label_style', 'switch_colors', 'switch_indicator',
-    'text', 'text_style',
+    'switch_label_style', 'switch_indicator',
+)
+_PATH_FIELDS = ('properties', 'local_addresses', 'modbus_rtu_addresses', 'modbus_tcp_addresses')
+_MERGE_FIELDS = frozenset(_OBJECT_FIELDS + _PATH_FIELDS)
+ALLOWED_PRESET_KEYS = frozenset({
+    'tool', 'switch_labels', 'switch_colors', 'text', *_MERGE_FIELDS,
 })
 
 
@@ -73,6 +76,14 @@ def validate_presets(presets):
             raise ValueError(f'presets.{pname}: unknown fields {sorted(unknown)}; allowed {sorted(ALLOWED_PRESET_KEYS)}')
 
 
+def _copy_record(record):
+    """常用属性和地址只含不可变标量。遇到嵌套容器时仍隔离整个记录。"""
+    for value in record.values():
+        if type(value) not in _JSON_SCALARS:
+            return deepcopy(record)
+    return record.copy()
+
+
 def _merge_paths(base, override, field):
     """按属性路径合并，控件覆盖预设；同一声明内部重复路径视为错误。"""
     merged = {}
@@ -88,8 +99,8 @@ def _merge_paths(base, override, field):
                 raise ValueError(f'{field}: duplicate member {path}')
             seen.add(path)
             # 更新已有键不会改变顺序，原生存在先设模式再设参数的依赖。
-            merged[path] = deepcopy(entry)
-    return list(merged.values())
+            merged[path] = entry
+    return [_copy_record(entry) for entry in merged.values()]
 
 
 def expand_widgets(widgets, presets=None):
@@ -113,20 +124,21 @@ def expand_widgets(widgets, presets=None):
         if preset_name is not None and preset_name not in presets:
             raise ValueError(f'Unknown preset: {preset_name}')
         base = presets.get(preset_name, {})
-        merged = deepcopy(base)
-        merged.update(deepcopy({key: value for key, value in widget.items() if key != 'preset'}))
-        for field in ('tool_properties', 'text_style', 'numeric_zoom', 'numeric_limits',
-                      'bit_switch', 'switch_action', 'window_switch', 'word_switch',
-                      'switch_label_style', 'switch_indicator'):
-            if field in base or field in widget:
+        # 先确定覆盖关系，再复制保留的数据。合并字段在下面各自生成独立副本。
+        merged = {**base, **widget}
+        merged.pop('preset', None)
+        for field, value in merged.items():
+            if field not in _MERGE_FIELDS and type(value) not in _JSON_SCALARS:
+                merged[field] = deepcopy(value)
+        for field in _OBJECT_FIELDS:
+            if field in merged:
                 bval = base.get(field, {})
                 wval = widget.get(field, {})
                 if not isinstance(bval, dict) or not isinstance(wval, dict):
                     raise ValueError(f'{name}.{field}: expected an object')
-                merged[field] = deepcopy(bval)
-                merged[field].update(deepcopy(wval))
-        for field in ('properties', 'local_addresses', 'modbus_rtu_addresses', 'modbus_tcp_addresses'):
-            if field in base or field in widget:
+                merged[field] = _copy_record({**bval, **wval})
+        for field in _PATH_FIELDS:
+            if field in merged:
                 merged[field] = _merge_paths(base.get(field, []), widget.get(field, []), field)
         if not merged.get('tool'):
             raise ValueError(f'{name}: tool is required on the widget or its preset')

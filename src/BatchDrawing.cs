@@ -70,6 +70,55 @@ namespace FStudioMcp {
    if(setName!=null)setName.Invoke(model,new object[]{name});
   }
 
+  static Dictionary<string,object> DrawingPageInfo(object page){
+   return Obj("uuid",PageUuid(page).ToString(),"id",Member(page,"Id"),"name",Member(page,"Name"),"type",Convert.ToString(Member(page,"Type")),
+    "width",Convert.ToDouble(Member(page,"Width")),"height",Convert.ToDouble(Member(page,"Height")));
+  }
+  static void CountDrawingName(Dictionary<string,int> counts,string name){
+   int n;counts.TryGetValue(name,out n);counts[name]=n+1;
+  }
+  /// <summary>与未筛选快照共享页面与同名统计语义；只读名称，不读位置、不分配模型句柄。</summary>
+  static Dictionary<string,object> DrawingSummary(object view,object page){
+   var counts=new Dictionary<string,int>(StringComparer.Ordinal);int total=0;
+   foreach(object model in (IEnumerable)Member(page,"Graphicses")){
+    CountDrawingName(counts,Convert.ToString(Member(model,"Comment")));total++;
+   }
+   return Obj("page",DrawingPageInfo(page),"total_count",total,"duplicate_name_count",counts.Count(x=>x.Value>1),"dirty",Member(view,"IsDirty"));
+  }
+  struct SnapshotItem {
+   internal object Model;
+   internal string Name;
+   internal int Index;
+   internal Rect Bounds;
+  }
+  /// <summary>按画布原顺序检查，以连续分组的外包矩形跳过不相交的整段图元，保留前 50 对的顺序。</summary>
+  static Dictionary<string,object>[] DrawingOverlaps(SnapshotItem[] all){
+   const int blockSize=16;
+   var blocks=new Rect[(all.Length+blockSize-1)/blockSize];
+   for(int i=0;i<all.Length;i++){
+    if(i%blockSize==0)blocks[i/blockSize]=Rect.Empty;
+    var bounds=all[i].Bounds;
+    // 原生模型可能尚未给某个坐标赋值；NaN 不能污染同组其他图元的外包矩形。
+    if(bounds.Width>0&&bounds.Height>0&&!Double.IsNaN(bounds.X)&&!Double.IsNaN(bounds.Y))blocks[i/blockSize].Union(bounds);
+   }
+   var overlaps=new List<Dictionary<string,object>>();
+   for(int i=0;i<all.Length&&overlaps.Count<50;i++){
+    var a=all[i].Bounds;if(a.Width<=0||a.Height<=0)continue;
+    for(int k=(i+1)/blockSize;k<blocks.Length&&overlaps.Count<50;k++){
+     if(!a.IntersectsWith(blocks[k]))continue;
+     int end=Math.Min(all.Length,(k+1)*blockSize);
+     for(int j=Math.Max(i+1,k*blockSize);j<end&&overlaps.Count<50;j++){
+      var b=all[j].Bounds;
+      if(b.Width<=0||b.Height<=0||!a.IntersectsWith(b)||a.Contains(b)||b.Contains(a))continue;
+      var inter=Rect.Intersect(a,b);
+      if(!inter.IsEmpty&&inter.Width>0.5&&inter.Height>0.5){
+       overlaps.Add(Obj("a",all[i].Name,"b",all[j].Name,"a_index",i,"b_index",j,"intersection",BoundsResult(inter)));
+      }
+     }
+    }
+   }
+   return overlaps.ToArray();
+  }
   /// <summary>一次遍历当前页顶层图元，返回紧凑几何快照；筛选身份按全集合判断，分页不隐藏同名冲突。</summary>
   /// <remarks>不合成公共页，不展开组。index 只是本次集合位置，不能代替 UUID 或触摸层级。</remarks>
   static object DrawingSnapshot(Dictionary<string,object>a,object view,object page){
@@ -101,15 +150,34 @@ namespace FStudioMcp {
    bool doAudit=a.ContainsKey("audit")&&a["audit"] is bool&&(bool)a["audit"];
    bool auditOverlaps=a.ContainsKey("audit_overlaps")&&a["audit_overlaps"] is bool&&(bool)a["audit_overlaps"];
    if(auditOverlaps)doAudit=true;
-   var all=((IEnumerable)Member(page,"Graphicses")).Cast<object>().Select((m,i)=>new {Model=m,Index=i,Name=Convert.ToString(Member(m,"Comment")),Type=m.GetType(),Bounds=DrawingBounds(m)}).ToArray();
    var wanted=names==null?null:new HashSet<string>(names,StringComparer.Ordinal);
-   var matched=all.Where(x=>(wanted==null||wanted.Contains(x.Name))&&(namePrefix==null||x.Name.StartsWith(namePrefix,StringComparison.Ordinal))&&(typeFilter==null||typeFilter.Contains(x.Type.FullName)||typeFilter.Contains(x.Type.Name))).ToArray();
-   var counts=matched.GroupBy(x=>x.Name,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.Count(),StringComparer.Ordinal);
+   bool filtered=names!=null||namePrefix!=null||typeFilter!=null;
+   var counts=new Dictionary<string,int>(StringComparer.Ordinal);
+   var auditCounts=doAudit&&filtered?new Dictionary<string,int>(StringComparer.Ordinal):counts;
+   var selected=new List<SnapshotItem>(limit);
+   var auditItems=doAudit?new List<SnapshotItem>():null;
+   int total=0,matched=0;
+   foreach(object model in (IEnumerable)Member(page,"Graphicses")){
+    var name=Convert.ToString(Member(model,"Comment"));
+    var item=new SnapshotItem{Model=model,Name=name,Index=total++};
+    // 体检覆盖全页；普通分页只为实际返回的条目读位置，仍扫描全部名称以识别跨页冲突。
+    if(doAudit){
+     item.Bounds=DrawingBounds(model);auditItems.Add(item);
+     if(filtered)CountDrawingName(auditCounts,name);
+    }
+    if((wanted!=null&&!wanted.Contains(name))||(namePrefix!=null&&!name.StartsWith(namePrefix,StringComparison.Ordinal)))continue;
+    if(typeFilter!=null&&!typeFilter.Contains(model.GetType().FullName)&&!typeFilter.Contains(model.GetType().Name))continue;
+    CountDrawingName(counts,name);
+    if(matched++<offset||selected.Count>=limit)continue;
+    if(!doAudit)item.Bounds=DrawingBounds(model);
+    selected.Add(item);
+   }
    // 保持已发布接口的 {name,count} 结构；重复总数按全集合计算，列表最多返回 100 项。
    var duplicates=counts.Where(x=>x.Value>1).ToArray();
-   var objects=matched.Skip(offset).Take(limit).Select(x=>{
-    var row=Obj("model",DescribeOwned(x.Model,view),"name",x.Name,"uuid",Convert.ToString(Member(x.Model,"UniqueId")),"type",x.Type.FullName,"bounds",BoundsResult(x.Bounds),"index",x.Index);
-    var zProp=x.Type.GetProperty("ZIndex");
+   var objects=selected.Select(x=>{
+    var type=x.Model.GetType();
+    var row=Obj("model",DescribeOwned(x.Model,view),"name",x.Name,"uuid",Convert.ToString(Member(x.Model,"UniqueId")),"type",type.FullName,"bounds",BoundsResult(x.Bounds),"index",x.Index);
+    var zProp=type.GetProperty("ZIndex");
     if(zProp!=null&&zProp.GetGetMethod()!=null)row["z_index"]=zProp.GetValue(x.Model,null);
     if(members!=null){
      var projected=new Dictionary<string,object>();
@@ -122,37 +190,26 @@ namespace FStudioMcp {
     return row;
    }).ToArray();
    int consumed=offset+objects.Length;
-   double pageW=Convert.ToDouble(Member(page,"Width")),pageH=Convert.ToDouble(Member(page,"Height"));
-   var result=Obj("page_uuid",PageUuid(page).ToString(),"page",Obj("uuid",PageUuid(page).ToString(),"id",Member(page,"Id"),"name",Member(page,"Name"),"type",Convert.ToString(Member(page,"Type")),"width",pageW,"height",pageH),
-    "items",objects,"total_count",all.Length,"scope","active_page_top_level_only","matched_count",matched.Length,"offset",offset,"limit",limit,"next_offset",consumed<matched.Length?(object)consumed:null,"complete",consumed>=matched.Length,
+   var pageInfo=DrawingPageInfo(page);
+   var result=Obj("page_uuid",pageInfo["uuid"],"page",pageInfo,
+    "items",objects,"total_count",total,"scope","active_page_top_level_only","matched_count",matched,"offset",offset,"limit",limit,"next_offset",consumed<matched?(object)consumed:null,"complete",consumed>=matched,
     "missing_names",names==null?new string[0]:names.Where(n=>!counts.ContainsKey(n)).ToArray(),"duplicate_names",duplicates.Take(100).Select(x=>Obj("name",x.Key,"count",x.Value)).ToArray(),"duplicate_name_count",duplicates.Length,
-    "filtered",names!=null||namePrefix!=null||typeFilter!=null,"includes_inherited",false,"expands_groups",false,"common_composition_included",false,"nested_children_included",false,"dirty",Member(view,"IsDirty"),"elapsed_ms",watch.Elapsed.TotalMilliseconds);
+    "filtered",filtered,"includes_inherited",false,"expands_groups",false,"common_composition_included",false,"nested_children_included",false,"dirty",Member(view,"IsDirty"));
    if(doAudit){
-    var oob=all.Where(x=>x.Bounds.Left<0||x.Bounds.Top<0||x.Bounds.Right>pageW||x.Bounds.Bottom>pageH)
-     .Select(x=>Obj("name",x.Name,"index",x.Index,"bounds",BoundsResult(x.Bounds))).ToArray();
+    var all=auditItems.ToArray();
+    double pageW=(double)pageInfo["width"],pageH=(double)pageInfo["height"];
+    var oob=all.Where(x=>x.Bounds.Left<0||x.Bounds.Top<0||x.Bounds.Right>pageW||x.Bounds.Bottom>pageH).ToArray();
     var unnamed=all.Where(x=>String.IsNullOrWhiteSpace(x.Name)).Select(x=>x.Index).ToArray();
-    var allDupCount=all.GroupBy(x=>x.Name??"",StringComparer.Ordinal).Count(g=>!String.IsNullOrWhiteSpace(g.Key)&&g.Count()>1);
-    var overlaps=new List<Dictionary<string,object>>();
-    if(auditOverlaps){
-     for(int i=0;i<all.Length&&overlaps.Count<50;i++){
-      var aR=all[i].Bounds;if(aR.Width<=0||aR.Height<=0)continue;
-      for(int j=i+1;j<all.Length&&overlaps.Count<50;j++){
-       var bR=all[j].Bounds;if(bR.Width<=0||bR.Height<=0)continue;
-       if(aR.Contains(bR)||bR.Contains(aR))continue; // 允许底板/卡片完全包含内部文字或子控件
-       var inter=Rect.Intersect(aR,bR);
-       if(!inter.IsEmpty&&inter.Width>0.5&&inter.Height>0.5){
-        overlaps.Add(Obj("a",all[i].Name,"b",all[j].Name,"a_index",all[i].Index,"b_index",all[j].Index,"intersection",BoundsResult(inter)));
-       }
-      }
-     }
-    }
-    var auditObj=Obj("ok",oob.Length==0&&unnamed.Length==0&&allDupCount==0&&(!auditOverlaps||overlaps.Count==0),
-     "out_of_bounds_count",oob.Length,"out_of_bounds",oob.Take(100).ToArray(),
+    var allDupCount=auditCounts.Count(x=>x.Value>1&&!String.IsNullOrWhiteSpace(x.Key));
+    var overlaps=auditOverlaps?DrawingOverlaps(all):null;
+    var auditObj=Obj("ok",oob.Length==0&&unnamed.Length==0&&allDupCount==0&&(!auditOverlaps||overlaps.Length==0),
+     "out_of_bounds_count",oob.Length,"out_of_bounds",oob.Take(100).Select(x=>Obj("name",x.Name,"index",x.Index,"bounds",BoundsResult(x.Bounds))).ToArray(),
      "unnamed_count",unnamed.Length,"unnamed_indices",unnamed.Take(50).ToArray(),
      "duplicate_name_count",allDupCount);
-    if(auditOverlaps){auditObj["overlap_count"]=overlaps.Count;auditObj["overlaps"]=overlaps.ToArray();}
+    if(auditOverlaps){auditObj["overlap_count"]=overlaps.Length;auditObj["overlaps"]=overlaps;}
     result["audit"]=auditObj;
    }
+   result["elapsed_ms"]=watch.Elapsed.TotalMilliseconds;
    return result;
   }
 
@@ -523,6 +580,19 @@ namespace FStudioMcp {
    ClearScopeHandles(draft);
   }
 
+  /// <summary>按实例校验插入后的全集，保留新增模型的实际下标，避免逐个重复扫描画布。</summary>
+  static Dictionary<object,int> CheckBatchInsertion(object[] original,object[] actual,object[] inserted){
+   const string error="Native batch insertion changed unexpected canvas entries";
+   if(actual.Length!=original.Length+inserted.Length)throw new InvalidOperationException(error);
+   var positions=new Dictionary<object,int>(actual.Length,new ModelReferenceComparer());
+   for(int i=0;i<actual.Length;i++){
+    if(actual[i]==null||positions.ContainsKey(actual[i]))throw new InvalidOperationException(error);
+    positions.Add(actual[i],i);
+   }
+   foreach(var model in original)if(!positions.Remove(model))throw new InvalidOperationException(error);
+   if(!new HashSet<object>(inserted,positions.Comparer).SetEquals(positions.Keys))throw new InvalidOperationException(error);
+   return positions;
+  }
   /// <summary>整批草稿准备成功后以一次原生插入、一个撤销组提交；异常时逐项收集回滚失败，保留首错。</summary>
   static object DrawingCreateMany(Dictionary<string,object>a,object view,object page,object context){
    var watch=Stopwatch.StartNew();RequireBasicPage(page);RequireBatchPage(a,page);
@@ -566,14 +636,14 @@ namespace FStudioMcp {
     if(placement==null)throw new InvalidOperationException("Native designer rejected batch insertion");
     CallNative(placement,"Commit");placementCommitted=true;
     var actual=((IEnumerable)Member(page,"Graphicses")).Cast<object>().ToArray();
-    if(actual.Length!=original.Length+widgets.Count||original.Any(x=>!actual.Any(y=>Object.ReferenceEquals(x,y)))||widgets.Any(w=>actual.Count(x=>Object.ReferenceEquals(x,w.Draft.Model))!=1))throw new InvalidOperationException("Native batch insertion changed unexpected canvas entries");
+    var positions=CheckBatchInsertion(original,actual,widgets.Select(w=>w.Draft.Model).ToArray());
     foreach(var widget in widgets){
      var model=widget.Draft.Model;var actualBounds=DrawingBounds(model);bool adjusted=BoundsDiffer(widget.Requested,actualBounds);
      if(Convert.ToString(Member(model,"Comment"))!=widget.Name)throw new InvalidOperationException("Native widget name did not persist: "+widget.Name);
      if(adjusted)warnings.Add(widget.Name+"：原生文字或控件规则调整了请求尺寸，请检查相邻内容间距。");
      if(actualBounds.Left<0||actualBounds.Top<0||actualBounds.Right>Convert.ToDouble(Member(page,"Width"))||actualBounds.Bottom>Convert.ToDouble(Member(page,"Height")))warnings.Add(widget.Name+"：实际边界超出页面。");
      // 句柄与所有原生回读都在 commit 前完成；句柄上限等错误必须仍可触发整个批次回滚。
-     results.Add(Obj("model",DescribeOwned(model,widget.Draft),"name",widget.Name,"uuid",Convert.ToString(Member(model,"UniqueId")),"type",model.GetType().FullName,"requested_bounds",BoundsResult(widget.Requested),"actual_bounds",BoundsResult(actualBounds),"bounds_adjusted",adjusted,"index",Array.FindIndex(actual,x=>Object.ReferenceEquals(x,model))));
+     results.Add(Obj("model",DescribeOwned(model,widget.Draft),"name",widget.Name,"uuid",Convert.ToString(Member(model,"UniqueId")),"type",model.GetType().FullName,"requested_bounds",BoundsResult(widget.Requested),"actual_bounds",BoundsResult(actualBounds),"bounds_adjusted",adjusted,"index",positions[model]));
     }
     inserted=watch.Elapsed.TotalMilliseconds;
     response=Obj("page_uuid",PageUuid(page).ToString(),"created",results.ToArray(),"count",results.Count,"warnings",warnings.ToArray(),"native_undo_transaction",true,"placement_operations",1,"canvas_changed",true,"dirty",Member(view,"IsDirty"),"persistence","save_project_to_persist","hardware_io",false,"text_scope","all_initialized_languages");

@@ -190,9 +190,12 @@ namespace FStudioMcp {
   static object[] PageInformation(object manager){return ((IEnumerable)CallNative(manager,"GetAllWindows")).Cast<object>().ToArray();}
   static Guid PageUuid(object settings){return (Guid)Member(settings,"UniqueId");}
   static string PageFile(object settings){var file=Path.GetFullPath(Convert.ToString(Member(settings,"ConfigFileName")));Within(file);return file;}
-  static object OpenPageView(Guid uuid) {
+  static IEnumerable<object> OpenPageViews() {
    var workbench=Resolve("Flexem.Studio.Workbench.IWorkbench");
-   return ((IEnumerable)Member(workbench,"ViewContentCollection")).Cast<object>().FirstOrDefault(view=>view.GetType().FullName=="Flexem.Studio.HMI.Window.HMIWindowViewContent"&&PageUuid(Member(view,"Model"))==uuid);
+   return ((IEnumerable)Member(workbench,"ViewContentCollection")).Cast<object>().Where(view=>view.GetType().FullName=="Flexem.Studio.HMI.Window.HMIWindowViewContent");
+  }
+  static object OpenPageView(Guid uuid) {
+   return OpenPageViews().FirstOrDefault(view=>PageUuid(Member(view,"Model"))==uuid);
   }
   static object PageModel(object service,object settings,out object view) {
    Guid uuid=PageUuid(settings);view=OpenPageView(uuid);
@@ -218,13 +221,36 @@ namespace FStudioMcp {
    if(Double.IsNaN(number)||Double.IsInfinity(number)||number<1||number>Int32.MaxValue||number!=Math.Truncate(number))throw new ArgumentException(name+" must be a positive integer");
    return (int)number;
   }
-  static Dictionary<string,object> PageDescription(object service,object information) {
-   var registered=Member(information,"Settings");var view=OpenPageView(PageUuid(registered));
+  static Dictionary<string,object> PageDescription(object service,object information,ILookup<Guid,object> views=null) {
+   var registered=Member(information,"Settings");var id=PageUuid(registered);
+   var view=views==null?OpenPageView(id):views[id].FirstOrDefault();
    var settings=view==null?registered:Member(view,"Model");
    var uuid=PageUuid(settings);
    var popupProp=settings.GetType().GetProperty("IsPopup");
    bool isPopup=popupProp!=null&&popupProp.PropertyType==typeof(bool)&&(bool)popupProp.GetValue(settings,null);
    return Obj("id",Member(settings,"Id"),"uuid",uuid.ToString(),"name",Member(settings,"Name"),"type",Convert.ToString(Member(settings,"Type")),"width",Member(settings,"Width"),"height",Member(settings,"Height"),"is_popup",isPopup,"file",PageFile(settings),"opened",(bool)CallNative(service,"IsWindowOpened",uuid),"dirty",view==null?false:Member(view,"IsDirty"));
+  }
+  static Dictionary<string,object>[] PageDescriptions(object service,object manager) {
+   // 只在本次 UI 调度中建立索引，保留首次匹配和未保存页面的实时值。
+   var views=OpenPageViews().ToLookup(view=>PageUuid(Member(view,"Model")));
+   return PageInformation(manager).Select(info=>PageDescription(service,info,views))
+    .OrderBy(p=>Convert.ToString(p["type"])).ThenBy(p=>Convert.ToInt32(p["id"])).ToArray();
+  }
+  static object SessionSummary() {
+   var file=ProjectFile();
+   var result=Obj("project",file,"pages",null,"canvas",null);
+   if(file==null)return result;
+   Within(file);
+   // 页面列表和活动画布相互独立。没有活动设计器时仍可读取页面。
+   try {
+    var service=PageWindowService();
+    result["pages"]=PageDescriptions(service,Member(service,"WindowManager"));
+   }catch(Exception e){result["pages_error"]=e.Message;}
+   try {
+    var view=DesignerView();
+    result["canvas"]=DrawingSummary(view,Member(view,"Model"));
+   }catch(Exception e){result["canvas_error"]=e.Message;}
+   return result;
   }
   static bool HasPopupArgs(Dictionary<string,object>a) {
    return new[]{"is_popup","popup_position","popup_x","popup_y","show_title_bar","show_close_button","is_monopolistic"}.Any(a.ContainsKey);
@@ -332,7 +358,7 @@ namespace FStudioMcp {
    if(op=="page_transmission_add")return AddPageTransmission(a);
    if(op=="page_transmission_remove")return RemovePageTransmission(a);
    if(op=="page_timer_remove")return RemovePageTimer(a);
-   if(op=="pages_list")return Obj("project",ProjectFile(),"pages",PageInformation(manager).Select(info=>PageDescription(service,info)).OrderBy(p=>Convert.ToString(p["type"])).ThenBy(p=>Convert.ToInt32(p["id"])).ToArray(),"supported_mutation_kinds",new[]{"Basic"},"execution_mode",ExecutionMode);
+   if(op=="pages_list")return Obj("project",ProjectFile(),"pages",PageDescriptions(service,manager),"supported_mutation_kinds",new[]{"Basic"},"execution_mode",ExecutionMode);
    if(op=="page_open_public"){
     // 公共页由当前工程原生管理器唯一给出，不接受任意UUID，也不修改页面类型或编号。
     // 此入口只打开既有公共页；普通page_open/create/delete的Basic和保留页保护保持原样。

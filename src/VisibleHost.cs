@@ -27,7 +27,7 @@ namespace FStudioMcp {
   // 仅公布实际已实现的通用宿主操作，不把缺失能力或私有扩展声明为可调用接口。
   static readonly string[] HostFeatures={"drawing_snapshot","drawing_snapshot_audit","drawing_snapshot_filters","drawing_create_many","batch_80_widgets","batch_200_members","batch_extended_configs","drawing_remove_many","drawing_tools","drawing_reorder_graphic","drawing_layout_graphics","drawing_duplicate_graphic","read_members","apply_members","member_paths","inline_job_result","inline_wait_ms","concurrent_pipe","keepalive_pipe",
    "page_open_public","page_configure_popup","page_set_background","drawing_configure_modbus_rtu_address","drawing_configure_modbus_tcp_address","drawing_configure_numeric_zoom","drawing_configure_numeric_limits","drawing_configure_window_switch","drawing_configure_word_switch","drawing_configure_switch_appearance",
-   "port_management","textlib_crud","label_crud","macro_crud","alarm_crud",
+   "session_summary","port_management","textlib_crud","label_crud","macro_crud","alarm_crud",
    "build_start","build_status","build_cancel","build_diagnostics","task_render_canvas","task_simulate_offline",
    "task_simulate_compiled_offline","task_simulator_capture","task_simulator_close","task_compiled_helper_close"};
   static readonly object gate=new object();
@@ -60,7 +60,7 @@ namespace FStudioMcp {
   static void Log(string text) {lock(logGate)File.AppendAllText(Path.Combine(stateDir,"visible-host.log"),DateTime.Now.ToString("o")+" "+text+Environment.NewLine,Encoding.UTF8);}
   // PNG 导出只观察既有画布或已拥有的模拟器，不保存/切换工程；这两项沿用只读观察权限。
   // compiled preflight 会授权服务端安装 Bin，不能因为该阶段自身只读就绕过编译所有权。
-  static bool IsReadOnly(string op) {return op=="state"||op=="commands"||op=="output"||op=="inspect_object"||op=="read_member"||op=="read_members"||op=="drawing_snapshot"||op=="drawing_state"||op=="drawing_catalog"||op=="drawing_tools"||op=="build_status"||op=="build_diagnostics"||op=="pages_list"||op=="page_sampling_list"||op=="port_list"||op=="textlib_list"||op=="label_list"||op=="macro_list"||op=="macro_get"||op=="alarm_list"||op=="task_render_canvas"||op=="task_simulator_capture";}
+  static bool IsReadOnly(string op) {return op=="session_summary"||op=="state"||op=="commands"||op=="output"||op=="inspect_object"||op=="read_member"||op=="read_members"||op=="drawing_snapshot"||op=="drawing_state"||op=="drawing_catalog"||op=="drawing_tools"||op=="build_status"||op=="build_diagnostics"||op=="pages_list"||op=="page_sampling_list"||op=="port_list"||op=="textlib_list"||op=="label_list"||op=="macro_list"||op=="macro_get"||op=="alarm_list"||op=="task_render_canvas"||op=="task_simulator_capture";}
   /// <summary>复用运行中程序集的类型元数据，减少每个控件重复扫描所有程序集的开销。</summary>
   static Type Native(string name) {
    Type cached;if(nativeTypes.TryGetValue(name,out cached))return cached;
@@ -108,6 +108,7 @@ namespace FStudioMcp {
    if(op.StartsWith("label_"))return LabelOperation(a);
    if(op.StartsWith("macro_"))return MacroOperation(a);
    if(op.StartsWith("alarm_"))return AlarmOperation(a);
+   if(op=="session_summary")return SessionSummary();
    if(op=="state")return LiveState();
    if(op=="output")return Output();
    if(op=="drawing_tools")return ListDrawingTools(a);

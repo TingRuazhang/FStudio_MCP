@@ -25,10 +25,24 @@ def bounds(value):
 
 
 def unwrap_snapshot(raw):
-    """兼容直接保存的 MCP 工具结果包装（{status: completed, result: {...}} 或 structuredContent）。"""
+    """兼容 JSON-RPC 信封、MCP 结构化结果、单条 JSON 文本及已完成的任务结果。"""
+    if isinstance(raw, dict) and raw.get('jsonrpc') == '2.0':
+        if 'error' in raw:
+            raise ValueError('Snapshot RPC failed')
+        raw = raw.get('result')
     if isinstance(raw, dict):
+        if raw.get('isError'):
+            raise ValueError('Snapshot tool failed')
         if 'structuredContent' in raw and isinstance(raw['structuredContent'], dict):
             raw = raw['structuredContent']
+        elif 'content' in raw:
+            blocks = raw['content']
+            if not (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+                    and blocks[0].get('type') == 'text' and isinstance(blocks[0].get('text'), str)):
+                raise ValueError('Expected one snapshot JSON text block')
+            raw = json.loads(blocks[0]['text'])
+        if not isinstance(raw, dict):
+            raise ValueError('Expected a snapshot object')
         if 'result' in raw and isinstance(raw['result'], dict) and 'page' in raw['result'] and 'items' in raw['result']:
             if raw.get('status') not in (None, 'completed'):
                 raise ValueError(f'Snapshot job is not completed: {raw.get("status")}')
@@ -100,6 +114,43 @@ def _rects_overlap(a, b, min_gap, tolerance):
     return gap_x + tolerance < min_gap and gap_y + tolerance < min_gap, gap_x, gap_y
 
 
+def _dense_overlaps(rects, min_gap, tolerance):
+    """密集布局逐对输出，避免为排序再缓存平方级的结果。"""
+    for i, a in enumerate(rects):
+        for j in range(i + 1, len(rects)):
+            overlaps, gx, gy = _rects_overlap(a, rects[j], min_gap, tolerance)
+            if overlaps:
+                yield i, j, gx, gy
+
+
+def _overlap_pairs(items, min_gap, tolerance):
+    """沿起点取值更多的轴筛选相邻矩形，仍按输入顺序报告所有命中。"""
+    rects = [item['bounds'] for item in items]
+    n = len(rects)
+    axis, size = 'x', 'width'
+    if len({r['y'] for r in rects}) > len({r['x'] for r in rects}):
+        axis, size = 'y', 'height'
+    intervals = sorted((r[axis], i, r[axis] + r[size]) for i, r in enumerate(rects))
+    # 所有区间在所选轴上都过近，排序无法跳过任何一对，直接按原顺序遍历。
+    if intervals and intervals[-1][0] - min(end for _, _, end in intervals) + tolerance < min_gap:
+        return _dense_overlaps(rects, min_gap, tolerance)
+    hits = []
+    for pos, (_, a, end) in enumerate(intervals):
+        for k in range(pos + 1, n):
+            start, b, _ = intervals[k]
+            # 与 _rects_overlap 保持相同的浮点运算顺序，恰好达到间隙时不报错。
+            if start - end + tolerance >= min_gap:
+                break
+            i, j = (a, b) if a < b else (b, a)
+            overlaps, gx, gy = _rects_overlap(rects[i], rects[j], min_gap, tolerance)
+            if overlaps:
+                hits.append((i, j, gx, gy))
+                if len(hits) >= 8 * n:
+                    return _dense_overlaps(rects, min_gap, tolerance)
+    hits.sort()
+    return iter(hits)
+
+
 def _edge_value(item_bounds, edge):
     if edge == 'left':
         return item_bounds['x']
@@ -129,12 +180,9 @@ def auto_audit(snapshots, tolerance=1, check_overlaps=False):
             issues.append({'code': 'unnamed' if not name else 'duplicate_name', 'name': name, 'count': len(matches)})
     _check_out_of_bounds(page, items, tolerance, issues)
     if check_overlaps:
-        for i in range(len(items)):
-            for j in range(i + 1, len(items)):
-                overlaps, gx, gy = _rects_overlap(items[i]['bounds'], items[j]['bounds'], 0, tolerance)
-                if overlaps:
-                    issues.append({'code': 'overlap', 'name': [items[i]['name'], items[j]['name']],
-                                   'gap_x': round(gx, 2), 'gap_y': round(gy, 2)})
+        for i, j, gx, gy in _overlap_pairs(items, 0, tolerance):
+            issues.append({'code': 'overlap', 'name': [items[i]['name'], items[j]['name']],
+                           'gap_x': round(gx, 2), 'gap_y': round(gy, 2)})
     counts = dict(Counter(i['code'] for i in issues))
     return {'ok': not issues, 'page_uuid': page['uuid'], 'page_name': page.get('name'),
             'page_size': {'width': page['width'], 'height': page['height']},
@@ -239,12 +287,9 @@ def check(snapshots, plan):
         selected = [unique(name) for name in group_names]
         if any(item is None for item in selected):
             continue
-        for i in range(len(selected)):
-            for j in range(i + 1, len(selected)):
-                overlaps, gx, gy = _rects_overlap(selected[i]['bounds'], selected[j]['bounds'], min_gap, tolerance)
-                if overlaps:
-                    issue('overlap', [selected[i]['name'], selected[j]['name']],
-                          min_gap=min_gap, gap_x=round(gx, 2), gap_y=round(gy, 2))
+        for i, j, gx, gy in _overlap_pairs(selected, min_gap, tolerance):
+            issue('overlap', [selected[i]['name'], selected[j]['name']],
+                  min_gap=min_gap, gap_x=round(gx, 2), gap_y=round(gy, 2))
     for rule in plan.get('same_size', []):
         if not isinstance(rule, dict) or set(rule) != {'dimension', 'names'} or rule['dimension'] not in ('width', 'height', 'both'):
             raise ValueError('same_size requires dimension (width/height/both) and at least two distinct names')

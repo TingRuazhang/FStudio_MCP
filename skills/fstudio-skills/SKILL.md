@@ -18,6 +18,10 @@ description: 用 FStudio MCP 又快又稳地制作、还原和修改繁易触摸
 
 ## 二、30 秒标准开工流程（最省步数）
 
+先看当前连接提供的工具。使用 `offline` 工具集时，先调用 `fstudio_health`，修改文件前关闭目标工程，完成后用 `fstudio_validate_project` 复查。使用 `canvas` 工具集时，优先批量读取和修改。需要端口、报警或宏等完整功能时，请按[接入说明](references/bundled-mcp.md)切回 `full`。
+
+使用原生宿主时按以下顺序操作。若概览带有 `job_id` 且仍在排队或执行，用 `fstudio_visible_job` 续查，避免重复提交。
+
 1. **一眼看清现状**：先调 `fstudio_session_overview`。一次就能拿到：FStudio 启没启、插件版本对不对、工作区有哪些工程、当前开了哪个工程、屏幕型号/色深、页面列表、活动页控件数，以及本地设备 ID 和已启用的 Modbus RTU 串口 `device_id`。
 2. **启动宿主与打开工程**：
    - 宿主没启动：调 `fstudio_visible_start(wait_seconds=15)`，服务端自动等到就绪再返回，不用自己循环猜。

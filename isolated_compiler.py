@@ -37,6 +37,11 @@ class IsolatedCompiler:
             self.pending[key]=self.host.request(op,**args)
         job=self.pending[key]
         if 'job_id' not in job:return job
+        # 首次回复已到终态时，不再向 UI 宿主重复查询原任务。
+        if job.get('status')=='completed':
+            self.observation_error=None
+            return job['result']
+        if job.get('status')=='failed':raise RuntimeError(job['error'])
         try:
             value=self.host.request('job',job_id=job['job_id'])
             self.observation_error=None
@@ -97,6 +102,7 @@ class IsolatedCompiler:
         return result
 
     def close(self):
+        self.host.close()
         if self.process is not None:
             self.process.close()
             self.process=None
